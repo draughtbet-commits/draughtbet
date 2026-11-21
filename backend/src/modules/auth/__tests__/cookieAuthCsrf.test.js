@@ -289,4 +289,29 @@ describe('HttpOnly Cookie JWT Transport, CSRF Defense & Refresh Reuse Detection 
       .set('Authorization', `Bearer ${issued.accessToken}`);
     expect(revokedRes.status).toBe(401);
   });
+
+  it('AUTH-02: enforces per-account login brute-force lockout (429) and binds CSRF tokens to the session userId', async () => {
+    const { generateCsrfToken, verifyCsrfToken } = await import('../../../utils/authCookies.js');
+    AuthService.__resetLoginLockouts();
+
+    // 1. CSRF token minted for user A is rejected when verified against user B
+    const csrfUserA = generateCsrfToken({ userId: 'user-a' });
+    expect(verifyCsrfToken(csrfUserA, { userId: 'user-a' })).toBe(true);
+    expect(verifyCsrfToken(csrfUserA, { userId: 'user-b' })).toBe(false);
+
+    // 2. 5 failed login attempts lock the account identifier against credential stuffing
+    for (let i = 0; i < 5; i++) {
+      const failRes = await request(app)
+        .post('/api/v1/auth/login')
+        .send({ email: adminUser.email, password: 'WrongPassword99!' });
+      expect(failRes.status).toBe(401);
+    }
+
+    const lockedRes = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: adminUser.email, password: 'StrongCookiePass1!' });
+    expect(lockedRes.status).toBe(429);
+    expect(lockedRes.body.error).toMatch(/Too many failed login attempts/i);
+    AuthService.__resetLoginLockouts();
+  });
 });

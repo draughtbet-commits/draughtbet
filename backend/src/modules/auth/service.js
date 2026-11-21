@@ -39,6 +39,43 @@ const userFamiliesMap = new Map();
 // Maps `${userId}:${refreshTokenId}` -> sessionFamily
 const tokenFamilyMap = new Map();
 
+// Per-identifier failed login attempt tracker for brute-force / credential-stuffing protection (AUTH-02)
+const LOGIN_LOCKOUT_WINDOW_MS = 15 * 60 * 1000;
+const loginFailuresMap = new Map();
+
+const getMaxFailedLoginAttempts = () => {
+  const raw = Number(process.env.LOGIN_MAX_FAILED_ATTEMPTS ?? 5);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 5;
+};
+
+const isLoginIdentifierLocked = (normId, now = Date.now()) => {
+  if (!normId) return false;
+  const entry = loginFailuresMap.get(normId);
+  if (!entry) return false;
+  if (entry.expiresAt <= now) {
+    loginFailuresMap.delete(normId);
+    return false;
+  }
+  return entry.count >= getMaxFailedLoginAttempts();
+};
+
+const recordLoginFailure = (normId, now = Date.now()) => {
+  if (!normId) return 0;
+  const existing = loginFailuresMap.get(normId);
+  if (!existing || existing.expiresAt <= now) {
+    const next = { count: 1, expiresAt: now + LOGIN_LOCKOUT_WINDOW_MS };
+    loginFailuresMap.set(normId, next);
+    return 1;
+  }
+  existing.count += 1;
+  return existing.count;
+};
+
+const clearLoginFailures = (normId) => {
+  if (!normId) return;
+  loginFailuresMap.delete(normId);
+};
+
 const markSessionFamilyActive = (userId, sessionFamily, refreshTokenId = null) => {
   if (!userId || !sessionFamily) return;
   sessionFamilyCache.set(`${userId}:${sessionFamily}`, {
@@ -113,10 +150,16 @@ function normalizePhone(phone) {
 export class AuthService {
   static __setPrisma(mockPrisma) {
     prisma = mockPrisma;
+    loginFailuresMap.clear();
   }
 
   static __setRedis(mockRedis) {
     redis = mockRedis;
+    loginFailuresMap.clear();
+  }
+
+  static __resetLoginLockouts() {
+    loginFailuresMap.clear();
   }
 
   static async register({ email, phone, username, fullName, address, password, dateOfBirth, fingerprintHash, countryCode, geoBinding }) {
@@ -210,13 +253,26 @@ const user = await prisma.$transaction(async (tx) => {
 
   static async login(identifier, password, fingerprintHash, fcmToken = null, { ip = null, userAgent = null, deviceInfo = null } = {}) {
     const trimmed = typeof identifier === 'string' ? identifier.trim() : '';
+    const normIdentifier = trimmed.includes('@')
+      ? trimmed.toLowerCase()
+      : normalizePhone(trimmed);
     const where = trimmed.includes('@')
-      ? { email: trimmed.toLowerCase() }
-      : { phone: normalizePhone(trimmed) };
+      ? { email: normIdentifier }
+      : { phone: normIdentifier };
+
+    if (isLoginIdentifierLocked(normIdentifier)) {
+      await bcrypt.compare(password, DUMMY_PASSWORD_HASH).catch(() => false);
+      const lockErr = new Error('Too many failed login attempts. Try again later.');
+      lockErr.name = 'LoginLockedError';
+      lockErr.statusCode = 429;
+      throw lockErr;
+    }
+
     const user = await prisma.user.findUnique({ where });
     if (!user) {
       // Constant-cost comparison prevents timing-based account enumeration.
       await bcrypt.compare(password, DUMMY_PASSWORD_HASH).catch(() => false);
+      recordLoginFailure(normIdentifier);
       throw new Error('Invalid credentials');
     }
 
@@ -224,8 +280,20 @@ const user = await prisma.$transaction(async (tx) => {
     // callers cannot enumerate banned accounts without knowing credentials.
     const valid = await bcrypt.compare(password, user.passwordHash);
     if (!valid) {
+      const failCount = recordLoginFailure(normIdentifier);
+      if (failCount >= getMaxFailedLoginAttempts()) {
+        await this.recordSecurityEvent(
+          user.id,
+          'LOGIN_LOCKOUT_TRIGGERED',
+          { identifier: normIdentifier, failedAttempts: failCount },
+          ip,
+          userAgent
+        );
+      }
       throw new Error('Invalid credentials');
     }
+
+    clearLoginFailures(normIdentifier);
 
     if (user.isBanned) {
       throw new Error('Account suspended');

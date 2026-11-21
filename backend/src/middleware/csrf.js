@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
+import jwt from 'jsonwebtoken';
 import logger from '../utils/logger.js';
 import {
   CSRF_COOKIE_NAME,
   ACCESS_COOKIE_NAME,
   REFRESH_COOKIE_NAME,
   parseCookies,
+  extractRefreshFromCookie,
   verifyCsrfToken
 } from '../utils/authCookies.js';
 
@@ -101,7 +103,12 @@ export const requireCsrfProtection = (req, res, next) => {
   const tokensMatch =
     cookieBuf.length === headerBuf.length && crypto.timingSafeEqual(cookieBuf, headerBuf);
 
-  if (!tokensMatch || !verifyCsrfToken(cookieToken)) {
+  const cookieUserId =
+    extractRefreshFromCookie(req)?.userId ||
+    (cookies[ACCESS_COOKIE_NAME] ? jwt.decode(cookies[ACCESS_COOKIE_NAME])?.userId : null) ||
+    null;
+
+  if (!tokensMatch || !verifyCsrfToken(cookieToken, { userId: cookieUserId })) {
     logger.warn(
       { event: 'csrf_token_invalid', path: req.originalUrl || req.path, requestId: req.id },
       'CSRF token mismatch or invalid signature'

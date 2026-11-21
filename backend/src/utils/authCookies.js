@@ -58,13 +58,24 @@ export const resolveCookiePolicy = () => {
   return { sameSite, secure, domain };
 };
 
+const hashUserBinding = (userId) =>
+  crypto.createHash('sha256').update(String(userId)).digest('base64url').slice(0, 16);
+
 /**
- * Mints an HMAC-signed CSRF token (`<nonce>.<hmac>`) bound to the server's
- * CSRF secret so neither cross-site attackers nor subdomain cookie-injection
- * can forge a valid token.
+ * Mints an HMAC-signed CSRF token (`<nonce>.<sig>` or session-bound
+ * `<nonce>.<userBinding>.<sig>`) bound to the server's CSRF secret so neither
+ * cross-site attackers nor subdomain cookie-injection can forge a valid token.
  */
-export const generateCsrfToken = () => {
+export const generateCsrfToken = ({ userId = null } = {}) => {
   const nonce = crypto.randomBytes(24).toString('base64url');
+  if (userId) {
+    const userBind = hashUserBinding(userId);
+    const sig = crypto
+      .createHmac('sha256', getCsrfSecret())
+      .update(`csrf:v2:${nonce}:${userBind}`)
+      .digest('base64url');
+    return `${nonce}.${userBind}.${sig}`;
+  }
   const sig = crypto
     .createHmac('sha256', getCsrfSecret())
     .update(`csrf:v1:${nonce}`)
@@ -73,11 +84,26 @@ export const generateCsrfToken = () => {
 };
 
 /**
- * Timing-safe verification of a signed CSRF token.
+ * Timing-safe verification of a signed CSRF token, including optional session
+ * user binding check (`userId`) for v2 tokens.
  */
-export const verifyCsrfToken = (token) => {
+export const verifyCsrfToken = (token, { userId = null } = {}) => {
   if (typeof token !== 'string' || !token) return false;
   const parts = token.split('.');
+  if (parts.length === 3 && parts[0] && parts[1] && parts[2]) {
+    const [nonce, userBind, sig] = parts;
+    if (userId && hashUserBinding(userId) !== userBind) {
+      return false;
+    }
+    const expected = crypto
+      .createHmac('sha256', getCsrfSecret())
+      .update(`csrf:v2:${nonce}:${userBind}`)
+      .digest('base64url');
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    const receivedBuf = Buffer.from(sig, 'utf8');
+    if (expectedBuf.length !== receivedBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, receivedBuf);
+  }
   if (parts.length !== 2 || !parts[0] || !parts[1]) return false;
   const [nonce, sig] = parts;
   const expected = crypto
@@ -133,7 +159,10 @@ export const setAuthCookies = (res, { accessToken, refreshToken, userId, csrfTok
     });
   }
 
-  const activeCsrf = csrfToken && verifyCsrfToken(csrfToken) ? csrfToken : generateCsrfToken();
+  const activeCsrf =
+    csrfToken && verifyCsrfToken(csrfToken, { userId })
+      ? csrfToken
+      : generateCsrfToken({ userId });
   setCsrfCookie(res, activeCsrf);
   return activeCsrf;
 };

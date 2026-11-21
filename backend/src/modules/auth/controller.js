@@ -179,6 +179,10 @@ authRouter.post('/login', authRateLimiter, requireAppVersion, async (req, res, n
     if (err && err.name === 'ZodError') {
       return res.status(400).json({ errors: err.errors || err.issues });
     }
+    // Return 429 for per-account login brute-force lockout
+    if (err.name === 'LoginLockedError' || err.statusCode === 429) {
+      return res.status(429).json({ error: err.message });
+    }
     // Return a generic 401 for bad credentials / banned users
     if (err.message === 'Invalid credentials' || err.message === 'Account suspended') {
       return res.status(401).json({ error: err.message });
