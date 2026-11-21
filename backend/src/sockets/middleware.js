@@ -3,6 +3,7 @@ import prisma from '../utils/db.js';
 import logger from '../utils/logger.js';
 import { getJwtSecret } from '../utils/jwtEnv.js';
 import { resolveAppVersionPolicy, isVersionSupported } from '../utils/appVersion.js';
+import { AuthService } from '../modules/auth/service.js';
 
 const JWT_SECRET = getJwtSecret();
 
@@ -57,8 +58,15 @@ export const socketAuthMiddleware = async (socket, next) => {
       return next(versionError);
     }
 
-    // Verify token
-    const decoded = jwt.verify(token, JWT_SECRET);
+    // Verify token with pinned HS256 algorithm and active session family check
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+    if (
+      typeof decoded.sessionFamily === 'string' &&
+      decoded.sessionFamily.length > 0 &&
+      !(await AuthService.isSessionFamilyActive(decoded.userId, decoded.sessionFamily))
+    ) {
+      return next(new Error('Authentication error: Session revoked'));
+    }
 
     // Re-check the account still exists and is not banned
     const user = await prisma.user.findUnique({

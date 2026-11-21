@@ -23,10 +23,47 @@ const DUMMY_PASSWORD_HASH =
 const jwtSecret = getJwtSecret();
 
 const ACCESS_TOKEN_EXPIRY = '15m';
+const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
+const ACCESS_TOKEN_TTL_MS = ACCESS_TOKEN_TTL_SECONDS * 1000;
+const SESSION_FAMILY_CACHE_TTL_SECONDS = 30;
+const SESSION_FAMILY_CACHE_TTL_MS = SESSION_FAMILY_CACHE_TTL_SECONDS * 1000;
 const REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 const GEO_BINDING_TTL_SECONDS = 10 * 60; // geo evidence lasts 10 minutes
 const MAX_DEV_GEO_BINDINGS = 5000;
 const devGeoBindings = new Map(); // Strictly development/test fallback when Redis is unreachable
+
+// Short-TTL in-process cache of session family validity (`${userId}:${family}` -> { active, expiresAt })
+const sessionFamilyCache = new Map();
+// Active session families per userId so revokeAllRefreshTokens can invalidate them immediately
+const userFamiliesMap = new Map();
+// Maps `${userId}:${refreshTokenId}` -> sessionFamily
+const tokenFamilyMap = new Map();
+
+const markSessionFamilyActive = (userId, sessionFamily, refreshTokenId = null) => {
+  if (!userId || !sessionFamily) return;
+  sessionFamilyCache.set(`${userId}:${sessionFamily}`, {
+    active: true,
+    expiresAt: Date.now() + SESSION_FAMILY_CACHE_TTL_MS
+  });
+  let set = userFamiliesMap.get(userId);
+  if (!set) {
+    set = new Set();
+    userFamiliesMap.set(userId, set);
+  }
+  set.add(sessionFamily);
+  if (refreshTokenId) {
+    tokenFamilyMap.set(`${userId}:${refreshTokenId}`, sessionFamily);
+  }
+};
+
+const markSessionFamilyRevoked = (userId, sessionFamily) => {
+  if (!userId || !sessionFamily) return;
+  sessionFamilyCache.set(`${userId}:${sessionFamily}`, {
+    active: false,
+    expiresAt: Date.now() + ACCESS_TOKEN_TTL_MS
+  });
+  userFamiliesMap.get(userId)?.delete(sessionFamily);
+};
 
 const isDevOrTestEnv = () =>
   process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test';
@@ -303,8 +340,12 @@ const user = await prisma.$transaction(async (tx) => {
       mfaVerified: Boolean(mfaVerified),
       ...(verifiedAt ? { mfaVerifiedAt: verifiedAt } : {})
     };
-    const accessToken = jwt.sign(jwtPayload, jwtSecret, { expiresIn: ACCESS_TOKEN_EXPIRY });
+    const accessToken = jwt.sign(jwtPayload, jwtSecret, {
+      algorithm: 'HS256',
+      expiresIn: ACCESS_TOKEN_EXPIRY
+    });
     const refreshTokenId = uuidv4();
+    markSessionFamilyActive(userId, sessionFamily, refreshTokenId);
 
     // Key: refresh:{userId}:{tokenId} -> value doesn't matter much, TTL is the focus
     const redisKey = `refresh:${userId}:${refreshTokenId}`;
@@ -515,11 +556,111 @@ const user = await prisma.$transaction(async (tx) => {
   }
 
   /**
+   * Checks whether a JWT session family is still active.
+   * Uses a short-TTL (30s) in-memory and Redis cache (`sess:family:{userId}:{family}`)
+   * to avoid querying Postgres on every authenticated request, while immediately
+   * reflecting revocations from logout, refresh-reuse detection, or account suspension.
+   */
+  static async isSessionFamilyActive(userId, sessionFamily) {
+    if (!userId || !sessionFamily) return true;
+    const cacheId = `${userId}:${sessionFamily}`;
+    const redisKey = `sess:family:${cacheId}`;
+    const now = Date.now();
+
+    const localEntry = sessionFamilyCache.get(cacheId);
+    if (localEntry && localEntry.expiresAt > now) {
+      return localEntry.active;
+    }
+    if (localEntry) {
+      sessionFamilyCache.delete(cacheId);
+    }
+
+    if (isRedisReady(redis) && typeof redis.get === 'function') {
+      try {
+        const cached = await redis.get(redisKey);
+        if (cached === 'revoked') {
+          markSessionFamilyRevoked(userId, sessionFamily);
+          return false;
+        }
+        if (cached === 'active') {
+          sessionFamilyCache.set(cacheId, {
+            active: true,
+            expiresAt: now + SESSION_FAMILY_CACHE_TTL_MS
+          });
+          return true;
+        }
+      } catch (_) {
+        // Fall through to DB lookup if Redis cache check errors
+      }
+    }
+
+    if (prisma?.userSession?.findFirst) {
+      const row = await prisma.userSession.findFirst({
+        where: {
+          userId,
+          family: sessionFamily,
+          status: 'ACTIVE',
+          expiresAt: { gt: new Date() }
+        },
+        select: { id: true }
+      });
+      if (row === null) {
+        markSessionFamilyRevoked(userId, sessionFamily);
+        if (isRedisReady(redis) && typeof redis.set === 'function') {
+          await redis.set(redisKey, 'revoked', 'EX', SESSION_FAMILY_CACHE_TTL_SECONDS).catch(() => {});
+        }
+        return false;
+      }
+      if (row) {
+        sessionFamilyCache.set(cacheId, {
+          active: true,
+          expiresAt: now + SESSION_FAMILY_CACHE_TTL_MS
+        });
+        if (isRedisReady(redis) && typeof redis.set === 'function') {
+          await redis.set(redisKey, 'active', 'EX', SESSION_FAMILY_CACHE_TTL_SECONDS).catch(() => {});
+        }
+        return true;
+      }
+    }
+
+    return true;
+  }
+
+  static async revokeSessionFamily(userId, sessionFamily) {
+    if (!userId || !sessionFamily) return;
+    markSessionFamilyRevoked(userId, sessionFamily);
+    if (isRedisReady(redis) && redis.status === 'ready' && typeof redis.set === 'function') {
+      await redis
+        .set(`sess:family:${userId}:${sessionFamily}`, 'revoked', 'EX', ACCESS_TOKEN_TTL_SECONDS)
+        .catch(() => {});
+    }
+    if (prisma?.userSession?.updateMany) {
+      await prisma.userSession
+        .updateMany({
+          where: { userId, family: sessionFamily, status: 'ACTIVE' },
+          data: { status: 'REVOKED' }
+        })
+        .catch(() => {});
+    }
+  }
+
+  /**
    * Revokes every refresh token and session a user holds. Called on ban (and
    * internally on refresh-token reuse) so a suspended/compromised account
    * cannot rotate any outstanding token.
    */
   static async revokeAllRefreshTokens(userId) {
+    const knownFamilies = Array.from(userFamiliesMap.get(userId) || []);
+    for (const family of knownFamilies) {
+      markSessionFamilyRevoked(userId, family);
+      if (isRedisReady(redis) && redis.status === 'ready' && typeof redis.set === 'function') {
+        await redis
+          .set(`sess:family:${userId}:${family}`, 'revoked', 'EX', ACCESS_TOKEN_TTL_SECONDS)
+          .catch(() => {});
+      }
+    }
+    userFamiliesMap.delete(userId);
+
     let redisCount = 0;
     if (isRedisReady(redis)) {
       const pattern = `refresh:${userId}:*`;
@@ -556,16 +697,40 @@ const user = await prisma.$transaction(async (tx) => {
     return user;
   }
 
-  static async logout(userId, refreshTokenId) {
-    const redisKey = `refresh:${userId}:${refreshTokenId}`;
-    if (isRedisReady(redis)) {
-      await redis.del(redisKey);
+  static async logout(userId, refreshTokenId, { sessionFamily = null } = {}) {
+    const resolvedFamily =
+      sessionFamily ||
+      (refreshTokenId ? tokenFamilyMap.get(`${userId}:${refreshTokenId}`) : null) ||
+      null;
+    if (refreshTokenId) {
+      tokenFamilyMap.delete(`${userId}:${refreshTokenId}`);
+    }
+    if (resolvedFamily) {
+      markSessionFamilyRevoked(userId, resolvedFamily);
+      if (isRedisReady(redis) && redis.status === 'ready' && typeof redis.set === 'function') {
+        await redis
+          .set(`sess:family:${userId}:${resolvedFamily}`, 'revoked', 'EX', ACCESS_TOKEN_TTL_SECONDS)
+          .catch(() => {});
+      }
+    }
+    if (refreshTokenId) {
+      const redisKey = `refresh:${userId}:${refreshTokenId}`;
+      if (isRedisReady(redis)) {
+        await redis.del(redisKey);
+      }
     }
     if (prisma) {
-      await prisma.userSession.updateMany({
-        where: { userId, refreshTokenHash: hashRefreshToken(refreshTokenId) },
-        data: { status: 'REVOKED' }
-      });
+      if (refreshTokenId) {
+        await prisma.userSession.updateMany({
+          where: { userId, refreshTokenHash: hashRefreshToken(refreshTokenId) },
+          data: { status: 'REVOKED' }
+        });
+      } else if (resolvedFamily) {
+        await prisma.userSession.updateMany({
+          where: { userId, family: resolvedFamily, status: 'ACTIVE' },
+          data: { status: 'REVOKED' }
+        });
+      }
     }
     return true;
   }

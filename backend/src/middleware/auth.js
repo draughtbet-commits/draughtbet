@@ -2,6 +2,7 @@ import jwt from 'jsonwebtoken';
 import prisma from '../utils/db.js';
 import { getJwtSecret } from '../utils/jwtEnv.js';
 import { extractAccessFromCookie } from '../utils/authCookies.js';
+import { AuthService } from '../modules/auth/service.js';
 
 const jwtSecret = getJwtSecret();
 
@@ -19,7 +20,15 @@ export const requireAuth = async (req, res, next) => {
       return res.status(401).json({ error: 'Authentication required' });
     }
 
-    const payload = jwt.verify(token, jwtSecret);
+    const payload = jwt.verify(token, jwtSecret, { algorithms: ['HS256'] });
+    if (
+      typeof payload.sessionFamily === 'string' &&
+      payload.sessionFamily.length > 0 &&
+      !(await AuthService.isSessionFamilyActive(payload.userId, payload.sessionFamily))
+    ) {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+
     const user = await prisma.user.findUnique({
       where: { id: payload.userId },
       select: {

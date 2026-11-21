@@ -252,5 +252,41 @@ describe('HttpOnly Cookie JWT Transport, CSRF Defense & Refresh Reuse Detection 
       .set('X-CSRF-Token', c3.db_csrf_token)
       .send({});
     expect(postLogoutRefresh.status).toBe(401);
+
+    // AUTH-01: Replaying the unexpired c3 access token after logout is immediately rejected (401)
+    const postLogoutAccessReplay = await request(app)
+      .get('/api/v1/admin/me')
+      .set('Cookie', toCookieHeader(c3));
+    expect(postLogoutAccessReplay.status).toBe(401);
+  });
+
+  it('AUTH-01: pins HS256 in JWT verification and rejects non-HS256 tokens and revoked session families', async () => {
+    const { default: jwt } = await import('jsonwebtoken');
+    const { getJwtSecret } = await import('../../../utils/jwtEnv.js');
+    const secret = getJwtSecret();
+
+    // 1. Token signed with HS384 instead of pinned HS256 -> 401
+    const hs384Token = jwt.sign(
+      { userId: adminUser.id, sessionFamily: 'fam-hs384', mfaVerified: true },
+      secret,
+      { algorithm: 'HS384', expiresIn: '15m' }
+    );
+    const hs384Res = await request(app)
+      .get('/api/v1/admin/me')
+      .set('Authorization', `Bearer ${hs384Token}`);
+    expect(hs384Res.status).toBe(401);
+
+    // 2. Valid HS256 token works before revocation, then fails immediately after revokeAllRefreshTokens
+    const issued = await AuthService.issueTokens(adminUser.id);
+    const okRes = await request(app)
+      .get('/api/v1/admin/me')
+      .set('Authorization', `Bearer ${issued.accessToken}`);
+    expect(okRes.status).toBe(200);
+
+    await AuthService.revokeAllRefreshTokens(adminUser.id);
+    const revokedRes = await request(app)
+      .get('/api/v1/admin/me')
+      .set('Authorization', `Bearer ${issued.accessToken}`);
+    expect(revokedRes.status).toBe(401);
   });
 });

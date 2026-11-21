@@ -279,7 +279,11 @@ authRouter.post('/logout', requireAuth, async (req, res, next) => {
     }
 
     if (refreshToken) {
-      await AuthService.logout(req.user.id, refreshToken);
+      await AuthService.logout(req.user.id, refreshToken, {
+        sessionFamily: req.auth?.sessionFamily || null
+      });
+    } else if (req.auth?.sessionFamily) {
+      await AuthService.revokeSessionFamily(req.user.id, req.auth.sessionFamily);
     }
 
     if (useCookies) {
