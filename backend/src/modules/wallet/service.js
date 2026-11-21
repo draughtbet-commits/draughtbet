@@ -1,8 +1,14 @@
 import crypto from 'crypto';
 import prisma from '../../utils/db.js';
 import logger from '../../utils/logger.js';
-import { postDepositCredit, getLedgerAvailable, getLedgerTransactions } from '../../services/ledgerService.js';
+import {
+  postDepositCredit,
+  getLedgerAvailable,
+  getLedgerTransactions
+} from '../../services/ledgerService.js';
+import { lockWalletForUpdate } from '../../services/matchService.js';
 import { enqueueWalletUpdated, enqueueNotificationDelivery } from '../../services/outboxService.js';
+import { enforceDepositLimit } from '../saferPlay/service.js';
 
 // Canonical money contract: a non-negative bounded minor-unit integer accepted
 // as a plain-digit string or number. Rejects floats, signs, exponent notation,
@@ -71,7 +77,13 @@ export const createDepositIntent = async (userId, amountMinorUnits, gateway, ema
   const reference = `${gateway.toLowerCase()}-${crypto.randomUUID()}`;
 
   return await prisma.$transaction(async (tx) => {
-    const wallet = await tx.wallet.findUnique({ where: { userId } });
+    const wallet =
+      typeof tx.$queryRaw === 'function'
+        ? await lockWalletForUpdate(tx, userId).then(async (locked) => {
+            const full = await tx.wallet?.findUnique?.({ where: { userId } });
+            return full || locked;
+          })
+        : await tx.wallet.findUnique({ where: { userId } });
     if (!wallet) {
       const error = new Error(`Wallet not found for userId ${userId}`);
       error.name = 'WalletNotFoundError';
@@ -82,6 +94,12 @@ export const createDepositIntent = async (userId, amountMinorUnits, gateway, ema
       const error = new Error('Deposits are only supported for NGN wallets');
       error.name = 'UnsupportedCurrencyError';
       throw error;
+    }
+    if (
+      typeof tx.saferPlayProfile?.findUnique === 'function' &&
+      typeof tx.depositIntent?.aggregate === 'function'
+    ) {
+      await enforceDepositLimit(tx, userId, amount);
     }
     return tx.depositIntent.create({
       data: {

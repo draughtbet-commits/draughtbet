@@ -112,6 +112,8 @@ export const assertEligibleForMoney = async (
       saferPlayProfile: {
         select: {
           stakeLimitMinorUnits: true,
+          pendingStakeLimitMinorUnits: true,
+          pendingStakeLimitRaisedAt: true,
           timeoutUntil: true,
           selfExcludedUntil: true
         }
@@ -158,15 +160,40 @@ export const assertEligibleForMoney = async (
         );
       }
     }
-    if (
-      stakeMinorUnits !== undefined &&
-      stakeMinorUnits !== null &&
-      profile.stakeLimitMinorUnits !== null &&
-      profile.stakeLimitMinorUnits !== undefined
-    ) {
-      const stake = BigInt(stakeMinorUnits);
-      if (stake > BigInt(profile.stakeLimitMinorUnits)) {
-        throw new StakeLimitExceededError();
+    if (stakeMinorUnits !== undefined && stakeMinorUnits !== null) {
+      let effectiveStakeLimit =
+        profile.stakeLimitMinorUnits !== null && profile.stakeLimitMinorUnits !== undefined
+          ? BigInt(profile.stakeLimitMinorUnits)
+          : null;
+      if (
+        profile.pendingStakeLimitMinorUnits !== null &&
+        profile.pendingStakeLimitMinorUnits !== undefined &&
+        profile.pendingStakeLimitRaisedAt
+      ) {
+        let coolingHours = 24;
+        try {
+          const settings = await db.platformSettings?.findUnique?.({
+            where: { id: 'singleton' }
+          });
+          if (settings?.limitRaiseCoolingHours) {
+            coolingHours = Number(settings.limitRaiseCoolingHours);
+          }
+        } catch {
+          coolingHours = 24;
+        }
+        const allowedAtMs =
+          new Date(profile.pendingStakeLimitRaisedAt).getTime() +
+          coolingHours * 60 * 60 * 1000;
+        if (nowMs >= allowedAtMs) {
+          const pending = BigInt(profile.pendingStakeLimitMinorUnits);
+          effectiveStakeLimit = pending <= 0n ? null : pending;
+        }
+      }
+      if (effectiveStakeLimit !== null) {
+        const stake = BigInt(stakeMinorUnits);
+        if (stake > effectiveStakeLimit) {
+          throw new StakeLimitExceededError();
+        }
       }
     }
   }

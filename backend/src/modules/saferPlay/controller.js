@@ -31,6 +31,9 @@ saferPlayRouter.put('/deposit-limit', requireAuth, async (req, res, next) => {
     if (error.name === 'InvalidAmountError') {
       return res.status(400).json({ error: error.message });
     }
+    if (error.name === 'AdminRestrictionLockedError') {
+      return res.status(403).json({ error: error.message });
+    }
     next(error);
   }
 });
@@ -44,6 +47,9 @@ saferPlayRouter.put('/stake-limit', requireAuth, async (req, res, next) => {
   } catch (error) {
     if (error.name === 'InvalidAmountError') {
       return res.status(400).json({ error: error.message });
+    }
+    if (error.name === 'AdminRestrictionLockedError') {
+      return res.status(403).json({ error: error.message });
     }
     next(error);
   }

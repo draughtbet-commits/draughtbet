@@ -23,13 +23,21 @@ export class SelfExclusionShrinkError extends Error {
   }
 }
 
+export class AdminRestrictionLockedError extends Error {
+  constructor(message = 'This limit was applied by compliance and cannot be raised or cleared by the player') {
+    super(message);
+    this.name = 'AdminRestrictionLockedError';
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 /**
- * Given a current (possibly null) base limit and a pending RAISE, resolve the
- * effective limit the player is actually under right now.
+ * Given a current (possibly null) base limit and a pending RAISE (or pending
+ * CLEAR represented by sentinel pending <= 0n), resolve the effective limit the
+ * player is actually under right now.
  */
 export const effectiveValue = (
   base,
@@ -43,7 +51,7 @@ export const effectiveValue = (
       new Date(raisedAt).getTime() + coolingHours * MILLIS_PER_HOUR
     );
     if (now.getTime() >= allowedAt.getTime()) {
-      return pending;
+      return pending <= 0n ? null : pending;
     }
   }
   return base ?? null;
@@ -114,10 +122,23 @@ export const getProfile = async (userId, { now = new Date(), dbp = prisma } = {}
 // Limits — deposit / stake
 // ---------------------------------------------------------------------------
 
+const isAdminImposedLimitActive = async (dbp, userId, adminField) => {
+  if (typeof dbp?.saferPlayEvent?.findFirst !== 'function') return false;
+  try {
+    const latestAdminEvent = await dbp.saferPlayEvent.findFirst({
+      where: { userId, field: adminField },
+      orderBy: { createdAt: 'desc' }
+    });
+    return Boolean(latestAdminEvent && latestAdminEvent.action === 'SET');
+  } catch {
+    return false;
+  }
+};
+
 export const setDepositLimit = async (
   userId,
   rawAmount,
-  { now = new Date(), dbp = prisma } = {}
+  { now = new Date(), dbp = prisma, isAdminActor = false } = {}
 ) => {
   const clear = rawAmount === null || rawAmount === undefined || rawAmount === '';
   const parsed = clear ? null : parseMinorUnits(rawAmount);
@@ -131,13 +152,52 @@ export const setDepositLimit = async (
   const profile = await dbp.saferPlayProfile.findUnique({ where: { userId } });
   const currentBase = profile?.depositLimitMinorUnits ?? null;
   const currentPending = profile?.pendingDepositLimitMinorUnits ?? null;
-  const currentRaisedAt = profile?.pendingDepositLimitRaisedAt ?? null;
   const currentEffective = profile
     ? resolveEffectiveDepositLimit(profile, now, coolingHours)
     : null;
 
-  // Clear the limit entirely
+  const isRaise = !clear && currentEffective !== null && parsed > currentEffective;
+
+  // Players cannot clear or raise an admin-imposed deposit limit
+  if (!isAdminActor && (clear || isRaise) && currentEffective !== null) {
+    const adminLocked = await isAdminImposedLimitActive(dbp, userId, 'admin:deposit_limit');
+    if (adminLocked) {
+      throw new AdminRestrictionLockedError();
+    }
+  }
+
+  // Clear the limit: if an effective limit is currently active and the actor is a
+  // player, stage the clear (pending = 0n sentinel) through the cooling-off window.
   if (clear) {
+    if (!isAdminActor && currentEffective !== null) {
+      const updated = await dbp.saferPlayProfile.upsert({
+        where: { userId },
+        create: {
+          userId,
+          depositLimitMinorUnits: currentEffective,
+          pendingDepositLimitMinorUnits: 0n,
+          pendingDepositLimitRaisedAt: now
+        },
+        update: {
+          depositLimitMinorUnits: currentEffective,
+          pendingDepositLimitMinorUnits: 0n,
+          pendingDepositLimitRaisedAt: now
+        }
+      });
+
+      await dbp.saferPlayEvent.create({
+        data: {
+          userId,
+          action: 'UPDATED',
+          field: 'pendingDepositLimitMinorUnits',
+          oldValue: currentEffective.toString(),
+          newValue: null
+        }
+      });
+
+      return profilePayload(updated, now, coolingHours);
+    }
+
     const updated = await dbp.saferPlayProfile.upsert({
       where: { userId },
       create: {
@@ -158,7 +218,7 @@ export const setDepositLimit = async (
         data: {
           userId,
           action: 'LIFTED',
-          field: 'depositLimitMinorUnits',
+          field: isAdminActor ? 'admin:deposit_limit' : 'depositLimitMinorUnits',
           oldValue: currentBase?.toString() ?? null,
           newValue: null
         }
@@ -168,11 +228,8 @@ export const setDepositLimit = async (
     return profilePayload(updated, now, coolingHours);
   }
 
-  // Lowering (or first-time set) — applies immediately.
-  const isRaise =
-    currentEffective !== null && parsed > currentEffective;
-
-  if (!isRaise) {
+  // Lowering (or first-time set, or admin override) — applies immediately.
+  if (!isRaise || isAdminActor) {
     const updated = await dbp.saferPlayProfile.upsert({
       where: { userId },
       create: {
@@ -233,7 +290,7 @@ export const setDepositLimit = async (
 export const setStakeLimit = async (
   userId,
   rawAmount,
-  { now = new Date(), dbp = prisma } = {}
+  { now = new Date(), dbp = prisma, isAdminActor = false } = {}
 ) => {
   const clear = rawAmount === null || rawAmount === undefined || rawAmount === '';
   const parsed = clear ? null : parseMinorUnits(rawAmount);
@@ -251,7 +308,45 @@ export const setStakeLimit = async (
     ? resolveEffectiveStakeLimit(profile, now, coolingHours)
     : null;
 
+  const isRaise = !clear && currentEffective !== null && parsed > currentEffective;
+
+  if (!isAdminActor && (clear || isRaise) && currentEffective !== null) {
+    const adminLocked = await isAdminImposedLimitActive(dbp, userId, 'admin:stake_limit');
+    if (adminLocked) {
+      throw new AdminRestrictionLockedError();
+    }
+  }
+
   if (clear) {
+    if (!isAdminActor && currentEffective !== null) {
+      const updated = await dbp.saferPlayProfile.upsert({
+        where: { userId },
+        create: {
+          userId,
+          stakeLimitMinorUnits: currentEffective,
+          pendingStakeLimitMinorUnits: 0n,
+          pendingStakeLimitRaisedAt: now
+        },
+        update: {
+          stakeLimitMinorUnits: currentEffective,
+          pendingStakeLimitMinorUnits: 0n,
+          pendingStakeLimitRaisedAt: now
+        }
+      });
+
+      await dbp.saferPlayEvent.create({
+        data: {
+          userId,
+          action: 'UPDATED',
+          field: 'pendingStakeLimitMinorUnits',
+          oldValue: currentEffective.toString(),
+          newValue: null
+        }
+      });
+
+      return profilePayload(updated, now, coolingHours);
+    }
+
     const updated = await dbp.saferPlayProfile.upsert({
       where: { userId },
       create: {
@@ -272,7 +367,7 @@ export const setStakeLimit = async (
         data: {
           userId,
           action: 'LIFTED',
-          field: 'stakeLimitMinorUnits',
+          field: isAdminActor ? 'admin:stake_limit' : 'stakeLimitMinorUnits',
           oldValue: currentBase?.toString() ?? null,
           newValue: null
         }
@@ -282,9 +377,7 @@ export const setStakeLimit = async (
     return profilePayload(updated, now, coolingHours);
   }
 
-  const isRaise = currentEffective !== null && parsed > currentEffective;
-
-  if (!isRaise) {
+  if (!isRaise || isAdminActor) {
     const updated = await dbp.saferPlayProfile.upsert({
       where: { userId },
       create: {
@@ -529,16 +622,28 @@ export const applyAdminSaferPlayRestriction = async (
     const rawUntil = selfExcludedUntil ?? (selfExclusionDays ? `${selfExclusionDays}d` : null);
     updatedProfile = await extendSelfExclusion(userId, rawUntil, { now, dbp });
   } else if (type === 'DEPOSIT_LIMIT') {
-    updatedProfile = await setDepositLimit(userId, depositLimitMinorUnits, { now, dbp });
+    updatedProfile = await setDepositLimit(userId, depositLimitMinorUnits, {
+      now,
+      dbp,
+      isAdminActor: true
+    });
   } else if (type === 'STAKE_LIMIT') {
-    updatedProfile = await setStakeLimit(userId, stakeLimitMinorUnits, { now, dbp });
+    updatedProfile = await setStakeLimit(userId, stakeLimitMinorUnits, {
+      now,
+      dbp,
+      isAdminActor: true
+    });
   } else {
     const err = new Error('Invalid restriction type');
     err.name = 'InvalidRestrictionTypeError';
     throw err;
   }
 
-  if (reason && typeof dbp.saferPlayEvent?.create === 'function') {
+  const isLiftedLimit =
+    (type === 'DEPOSIT_LIMIT' && (depositLimitMinorUnits === null || depositLimitMinorUnits === undefined || depositLimitMinorUnits === '')) ||
+    (type === 'STAKE_LIMIT' && (stakeLimitMinorUnits === null || stakeLimitMinorUnits === undefined || stakeLimitMinorUnits === ''));
+
+  if (!isLiftedLimit && typeof dbp.saferPlayEvent?.create === 'function') {
     await dbp.saferPlayEvent.create({
       data: {
         userId,
@@ -547,7 +652,7 @@ export const applyAdminSaferPlayRestriction = async (
         oldValue: { actorId },
         newValue: {
           type,
-          reason,
+          reason: reason || 'Admin compliance restriction',
           appliedAt: now.toISOString(),
           timeoutUntil: updatedProfile.timeoutUntil,
           selfExcludedUntil: updatedProfile.selfExcludedUntil,
@@ -664,11 +769,29 @@ export const enforceDepositLimit = async (
   const limit = resolveEffectiveDepositLimit(profile, now, coolingHours);
   if (limit === null) return;
 
+  // Expire abandoned PENDING deposit intents older than PENDING_DEPOSIT_EXPIRY_MINUTES (default 30m)
+  // before aggregating, so active PENDING intents count toward the 24h limit without locking out
+  // players whose earlier checkout tab was abandoned hours ago.
+  const expiryMinutesRaw = Number(process.env.PENDING_DEPOSIT_EXPIRY_MINUTES ?? 30);
+  const expiryMinutes =
+    Number.isFinite(expiryMinutesRaw) && expiryMinutesRaw > 0 ? expiryMinutesRaw : 30;
+  const staleCutoff = new Date(now.getTime() - expiryMinutes * 60_000);
+  if (typeof dbp.depositIntent?.updateMany === 'function') {
+    await dbp.depositIntent.updateMany({
+      where: {
+        userId,
+        status: 'PENDING',
+        createdAt: { lt: staleCutoff }
+      },
+      data: { status: 'FAILED' }
+    });
+  }
+
   const since = new Date(now.getTime() - 24 * 3600e3);
   const agg = await dbp.depositIntent.aggregate({
     where: {
       userId,
-      status: 'COMPLETED',
+      status: { in: ['COMPLETED', 'PENDING'] },
       createdAt: { gte: since }
     },
     _sum: { amountMinorUnits: true }
