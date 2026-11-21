@@ -5,8 +5,11 @@ import { createMatchWithStakes, ActiveMatchError } from '../../services/matchSer
 import { hasPreterminalMatchForPlayers } from '../match/service.js';
 import { finalizeMatchActivation } from '../../services/gameActivationService.js';
 import { NotificationService } from '../notification/service.js';
+import { getLedgerAvailable, InsufficientFundsError } from '../../services/ledgerService.js';
 
-export { ActiveMatchError };
+export { ActiveMatchError, InsufficientFundsError };
+
+export const MAX_OPEN_CALLOUTS_PER_USER = 3;
 
 export class CalloutUnavailableError extends Error {
   constructor(message = 'Callout is no longer available') {
@@ -37,6 +40,31 @@ export class TierMismatchError extends Error {
 }
 
 export const createCallout = async (challengerId, tier, stakeMinorUnits) => {
+  const stake = BigInt(stakeMinorUnits);
+  if (
+    typeof prisma.ledgerAccount?.findMany === 'function' &&
+    typeof prisma.ledgerEntry?.aggregate === 'function'
+  ) {
+    const available = await getLedgerAvailable(prisma, challengerId);
+    if (available !== undefined && available < stake) {
+      throw new InsufficientFundsError('Insufficient wallet balance to create callout');
+    }
+  }
+  if (typeof prisma.callout?.count === 'function') {
+    const openCount = await prisma.callout.count({
+      where: {
+        challengerId,
+        status: 'OPEN',
+        expiresAt: { gt: new Date() }
+      }
+    });
+    if (typeof openCount === 'number' && openCount >= MAX_OPEN_CALLOUTS_PER_USER) {
+      throw new CalloutUnavailableError(
+        `Maximum open callouts reached (${MAX_OPEN_CALLOUTS_PER_USER})`
+      );
+    }
+  }
+
   // Expiry is 15 minutes by default, per typical realtime app lifecycles (can be tuned)
   const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
   
@@ -44,7 +72,7 @@ export const createCallout = async (challengerId, tier, stakeMinorUnits) => {
     data: {
       challengerId,
       tier,
-      stakeMinorUnits: BigInt(stakeMinorUnits),
+      stakeMinorUnits: stake,
       status: 'OPEN',
       expiresAt
     },
@@ -154,26 +182,73 @@ export const acceptCallout = async (userId, calloutId) => {
       throw new SelfAcceptError();
     }
 
-    // 3. Validate both users' authoritative eligibility (tier, ban)
+    // 3. Validate both users' authoritative eligibility (tier, ban, admin role)
     const [challenger, acceptor] = await Promise.all([
       tx.user.findUnique({
         where: { id: callout.challengerId },
-        select: { id: true, tier: true, isBanned: true }
+        select: { id: true, tier: true, isBanned: true, isAdmin: true }
       }),
       tx.user.findUnique({
         where: { id: userId },
-        select: { id: true, tier: true, isBanned: true }
+        select: { id: true, tier: true, isBanned: true, isAdmin: true }
       })
     ]);
 
-    if (!challenger || challenger.isBanned) {
+    if (!challenger || challenger.isBanned || challenger.isAdmin === true) {
       throw new NotEligibleError('Challenger is not eligible to play');
     }
-    if (!acceptor || acceptor.isBanned) {
+    if (!acceptor || acceptor.isBanned || acceptor.isAdmin === true) {
       throw new NotEligibleError('Acceptor is not eligible to play');
     }
     if (acceptor.tier !== callout.tier) {
       throw new TierMismatchError();
+    }
+
+    // 3b. Anti-collusion gate (GAME-01): block callout acceptance when challenger
+    //     and acceptor share a device fingerprint or active session IP address.
+    if (typeof tx.deviceFingerprint?.findMany === 'function') {
+      const devices =
+        (await tx.deviceFingerprint.findMany({
+          where: { userId: { in: [callout.challengerId, userId] } },
+          select: { userId: true, fingerprintHash: true }
+        })) || [];
+      const challengerFps = new Set(
+        devices
+          .filter((d) => d.userId === callout.challengerId && d.fingerprintHash)
+          .map((d) => d.fingerprintHash)
+      );
+      const sharedDevice = devices.some(
+        (d) => d.userId === userId && d.fingerprintHash && challengerFps.has(d.fingerprintHash)
+      );
+      if (sharedDevice) {
+        throw new NotEligibleError(
+          'Callout rejected by anti-collusion policy: shared device detected'
+        );
+      }
+    }
+    if (typeof tx.userSession?.findMany === 'function') {
+      const sessions =
+        (await tx.userSession.findMany({
+          where: {
+            userId: { in: [callout.challengerId, userId] },
+            status: 'ACTIVE',
+            ipAddress: { not: null }
+          },
+          select: { userId: true, ipAddress: true }
+        })) || [];
+      const challengerIps = new Set(
+        sessions
+          .filter((s) => s.userId === callout.challengerId && s.ipAddress)
+          .map((s) => s.ipAddress)
+      );
+      const sharedIp = sessions.some(
+        (s) => s.userId === userId && s.ipAddress && challengerIps.has(s.ipAddress)
+      );
+      if (sharedIp) {
+        throw new NotEligibleError(
+          'Callout rejected by anti-collusion policy: shared IP detected'
+        );
+      }
     }
 
     // 4. Active-match eligibility for both players: the whole pre-terminal

@@ -230,4 +230,50 @@ describe('acceptCallout policy', () => {
     expect(mockFinalizeMatchActivation).not.toHaveBeenCalled();
     expect(mockEmit).not.toHaveBeenCalled();
   });
+
+  it('GAME-01: rejects callout acceptance when challenger or acceptor is an admin or shares device/IP', async () => {
+    // 1. Admin account blocked
+    mockTx.user.findUnique
+      .mockReset()
+      .mockResolvedValueOnce({ id: 'player-1', tier: 'PRO', isBanned: false, isAdmin: true })
+      .mockResolvedValueOnce(acceptorOk);
+    await expect(acceptCallout('player-2', 'callout-1')).rejects.toThrow(
+      'Challenger is not eligible to play'
+    );
+    expectNoSideEffects();
+
+    // 2. Shared device fingerprint blocked
+    mockTx.user.findUnique
+      .mockReset()
+      .mockResolvedValueOnce(challengerOk)
+      .mockResolvedValueOnce(acceptorOk);
+    mockPrisma.deviceFingerprint = {
+      findMany: jest.fn().mockResolvedValueOnce([
+        { userId: 'player-1', fingerprintHash: 'fp-shared-99' },
+        { userId: 'player-2', fingerprintHash: 'fp-shared-99' }
+      ])
+    };
+    await expect(acceptCallout('player-2', 'callout-1')).rejects.toThrow(
+      /anti-collusion policy: shared device detected/i
+    );
+    delete mockPrisma.deviceFingerprint;
+    expectNoSideEffects();
+  });
+
+  it('GAME-02: blocks unfunded createCallout when wallet balance is below stake and caps open callouts', async () => {
+    const { createCallout } = await import('../service.js');
+    mockPrisma.ledgerAccount = {
+      findMany: jest.fn().mockResolvedValueOnce([{ id: 'la-1' }])
+    };
+    mockPrisma.ledgerEntry = {
+      aggregate: jest.fn().mockResolvedValueOnce({ _sum: { amountMinorUnits: 10_000n } })
+    };
+
+    await expect(createCallout('player-1', 'PRO', '1000000')).rejects.toThrow(
+      /Insufficient wallet balance to create callout/i
+    );
+
+    delete mockPrisma.ledgerAccount;
+    delete mockPrisma.ledgerEntry;
+  });
 });

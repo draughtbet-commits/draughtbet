@@ -4,6 +4,7 @@ import logger from '../utils/logger.js';
 import prisma from '../utils/db.js';
 import { getIO } from '../sockets/index.js';
 import { debitStakes, InsufficientFundsError, ActiveMatchError } from '../services/matchService.js';
+import { getLedgerAvailable } from '../services/ledgerService.js';
 import { finalizeMatchActivation } from '../services/gameActivationService.js';
 import { STAKE_PRESETS } from '../middleware/tierEnforcement.js';
 import { NotificationService } from '../modules/notification/service.js';
@@ -78,9 +79,29 @@ export const processMatchmakingQueues = async () => {
               io.to(`user:${player1Id}`).emit('error', { message: 'Match failed: you are already in a match' });
               io.to(`user:${player2Id}`).emit('error', { message: 'Match failed: you are already in a match' });
             } else if (!funded && err instanceof InsufficientFundsError) {
+              // GAME-02: Re-queue whichever player still holds sufficient balance so an
+              // underfunded opponent cannot evict a solvent player from the queue.
               const io = getIO();
-              io.to(`user:${player1Id}`).emit('error', { message: 'Match failed: Insufficient funds' });
-              io.to(`user:${player2Id}`).emit('error', { message: 'Match failed: Insufficient funds' });
+              const stakeRequired = BigInt(stakeMinorUnits);
+              for (const pid of [player1Id, player2Id]) {
+                let solvent = false;
+                if (
+                  typeof prisma.ledgerAccount?.findMany === 'function' &&
+                  typeof prisma.ledgerEntry?.aggregate === 'function'
+                ) {
+                  try {
+                    const avail = await getLedgerAvailable(prisma, pid);
+                    solvent = avail !== undefined && avail >= stakeRequired;
+                  } catch {
+                    solvent = false;
+                  }
+                }
+                if (solvent && typeof redis?.zadd === 'function') {
+                  await redis.zadd(queueKey, Date.now(), pid).catch(() => {});
+                } else {
+                  io.to(`user:${pid}`).emit('error', { message: 'Match failed: Insufficient funds' });
+                }
+              }
             } else if (!funded) {
               const io = getIO();
               io.to(`user:${player1Id}`).emit('error', { message: 'Matchmaking error. Please try again.' });

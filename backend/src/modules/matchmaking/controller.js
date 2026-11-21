@@ -3,6 +3,7 @@ import { requireAuth } from '../../middleware/auth.js';
 import { requireValidStake } from '../../middleware/tierEnforcement.js';
 import { EligibilityService } from '../eligibility/service.js';
 import { hasPreterminalMatchForPlayers } from '../match/service.js';
+import { getLedgerAvailable } from '../../services/ledgerService.js';
 import prisma from '../../utils/db.js';
 import redis from '../../utils/redis.js';
 import logger from '../../utils/logger.js';
@@ -20,6 +21,19 @@ matchmakingRouter.post('/join', requireAuth, requireValidStake(false), async (re
     // are enforced here so an ineligible player never reaches a queue, and again
     // at funding time inside the atomic debit transaction.
     await eligibilityService.canJoinMatch(userId, { stakeMinorUnits });
+
+    // GAME-02: Verify available wallet balance before admitting player to queue
+    if (
+      typeof prisma.ledgerAccount?.findMany === 'function' &&
+      typeof prisma.ledgerEntry?.aggregate === 'function'
+    ) {
+      const available = await getLedgerAvailable(prisma, userId);
+      if (available !== undefined && available < BigInt(stakeMinorUnits)) {
+        return res.status(402).json({
+          error: 'Insufficient wallet balance to join matchmaking queue'
+        });
+      }
+    }
 
     // A player may only be in one game at a time. Refuse to enqueue anyone
     // already holding a pre-terminal match (DRAFT/OPEN/FUNDED/READY/IN_PLAY,

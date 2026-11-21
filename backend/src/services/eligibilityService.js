@@ -106,6 +106,11 @@ export const assertEligibleForMoney = async (
       countryCode: true,
       kycStatus: true,
       isBanned: true,
+      isAdmin: true,
+      adminRoleAssignments: {
+        select: { id: true },
+        take: 1
+      },
       eligibility: {
         select: { id: true, countryAllowed: true, ageVerified: true }
       },
@@ -137,6 +142,14 @@ export const assertEligibleForMoney = async (
   }
   if (user.isBanned) {
     throw new AccountRestrictedError();
+  }
+  if (
+    user.isAdmin === true ||
+    (Array.isArray(user.adminRoleAssignments) && user.adminRoleAssignments.length > 0)
+  ) {
+    throw new AccountRestrictedError(
+      'Administrative staff accounts are prohibited from real-money gameplay, callouts, and withdrawals'
+    );
   }
 
   const nowMs = now.getTime();

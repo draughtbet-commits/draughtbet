@@ -149,4 +149,20 @@ describe('Matchmaking smoke', () => {
     expect(res.body).toEqual({ status: 'dequeued' });
     expect(mockRedis.zrem).toHaveBeenCalledWith('queue:AMATEUR:50000', 'user-1');
   });
+
+  it('GAME-01: blocks administrative staff accounts from joining real-money matchmaking (403)', async () => {
+    mockPrisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      tier: 'AMATEUR',
+      countryCode: 'NG',
+      kycStatus: 'VERIFIED',
+      isBanned: false,
+      isAdmin: true,
+      eligibility: { id: 'elig-1', countryAllowed: true, ageVerified: true }
+    });
+    const res = await request(app).post('/api/v1/matchmaking/join').send({ stakeMinorUnits: 50000 });
+    expect(res.status).toBe(403);
+    expect(res.body.error).toMatch(/Administrative staff accounts are prohibited/i);
+    expect(mockRedis.zadd).not.toHaveBeenCalled();
+  });
 });

@@ -35,6 +35,12 @@ calloutRouter.post('/', requireAuth, requireValidStake(true), async (req, res, n
     const callout = await createCallout(userId, tier, stakeMinorUnits);
     res.status(201).json({ callout });
   } catch (err) {
+    if (err.name === 'InsufficientFundsError') {
+      return res.status(402).json({ error: err.message });
+    }
+    if (err.name === 'CalloutUnavailableError') {
+      return res.status(409).json({ error: err.message });
+    }
     const status = EligibilityService.statusCode(err);
     if (status !== 500) {
       return res.status(status).json({ error: err.message });
