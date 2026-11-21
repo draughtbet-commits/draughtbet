@@ -13,10 +13,20 @@ import {
 describe('safeMigrate — safe ordered Prisma migration preflight & execution', () => {
   it('discovers all repository Prisma migrations in deterministic lexicographic order', () => {
     const { migrations } = discoverMigrations();
-    expect(migrations.length).toBeGreaterThanOrEqual(25);
+    expect(migrations.length).toBeGreaterThanOrEqual(26);
     const names = migrations.map((m) => m.name);
     expect(names).toEqual([...names].sort((a, b) => a.localeCompare(b)));
     expect(migrations[0].name).toBe('20260826043453_init');
+    const triggerMig = migrations.find(
+      (m) => m.name === '20261121000000_append_only_ledger_and_audit_triggers'
+    );
+    expect(triggerMig).toBeDefined();
+    const analysis = analyzeMigrationSql(triggerMig.name, triggerMig.sql);
+    expect(analysis.hazards).toEqual([]);
+    expect(analysis.warnings).toEqual([]);
+    expect(triggerMig.sql).toContain('trg_admin_audit_log_immutable');
+    expect(triggerMig.sql).toContain('trg_ledger_transaction_immutable');
+    expect(triggerMig.sql).toContain('trg_ledger_entry_immutable');
   });
 
   it('detects destructive SQL and unsafe enum add+use in the same transaction', () => {

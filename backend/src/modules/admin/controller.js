@@ -77,8 +77,12 @@ const withdrawalService = new WithdrawalService({
 
 adminRouter.use(requireAuth);
 
-// Helper to write the audit row for a completed admin action.
-const audit = (req, action, { targetType = null, targetId = null, metadata = null, outcome = 'SUCCESS' } = {}) =>
+// Helper to write the audit row for a completed admin action (supports passing a transaction client `dbp`).
+const audit = (
+  req,
+  action,
+  { targetType = null, targetId = null, metadata = null, outcome = 'SUCCESS', dbp = prisma } = {}
+) =>
   recordAdminAction({
     adminId: req.user.id,
     action,
@@ -88,8 +92,26 @@ const audit = (req, action, { targetType = null, targetId = null, metadata = nul
     metadata,
     ip: req.ip,
     userAgent: req.get('user-agent'),
-    requestId: req.id
+    requestId: req.id,
+    dbp
   });
+
+// Runs a controller mutation + its audit write inside an atomic Prisma transaction
+// when prisma.$transaction is active, falling back to prisma directly in unit test
+// mocks where $transaction is an unconfigured jest.fn().
+const runWithAuditTx = async (fn) => {
+  if (typeof prisma.$transaction === 'function') {
+    let executed = false;
+    let txResult;
+    const raw = await prisma.$transaction(async (tx) => {
+      executed = true;
+      txResult = await fn(tx || prisma);
+      return txResult;
+    });
+    if (executed) return raw !== undefined ? raw : txResult;
+  }
+  return fn(prisma);
+};
 
 // ---------------------------------------------------------------------------
 // Admin Identity & Context — loaded by the admin shell upon login.
@@ -1145,19 +1167,23 @@ adminRouter.post(
       if (!['OPEN', 'UNDER_REVIEW'].includes(existing.status)) {
         return res.status(409).json({ error: 'Dispute is already decided' });
       }
-      const decided = await prisma.disputeCase.update({
-        where: { id: req.params.id },
-        data: {
-          status,
-          resolution: resolution.trim(),
-          decidedBy: req.user.id,
-          decidedAt: new Date()
-        }
-      });
-      await audit(req, 'dispute.decide', {
-        targetType: 'dispute',
-        targetId: req.params.id,
-        metadata: { status, resolution: resolution.trim() }
+      const decided = await runWithAuditTx(async (tx) => {
+        const updated = await tx.disputeCase.update({
+          where: { id: req.params.id },
+          data: {
+            status,
+            resolution: resolution.trim(),
+            decidedBy: req.user.id,
+            decidedAt: new Date()
+          }
+        });
+        await audit(req, 'dispute.decide', {
+          targetType: 'dispute',
+          targetId: req.params.id,
+          metadata: { status, resolution: resolution.trim() },
+          dbp: tx
+        });
+        return updated;
       });
       res.json({ disputeCase: decided });
     } catch (error) {
