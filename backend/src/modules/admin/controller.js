@@ -1383,12 +1383,32 @@ adminRouter.post(
       if (!userId || !reference || typeof reference !== 'string' || reference.trim() === '') {
         return res.status(400).json({ error: 'userId and reference are required' });
       }
+      if (typeof reason !== 'string' || reason.trim() === '') {
+        return res.status(400).json({ error: 'reason is required for ledger adjustments' });
+      }
       if (!['CREDIT', 'DEBIT'].includes(direction)) {
         return res.status(400).json({ error: 'direction must be CREDIT or DEBIT' });
       }
       const amount = parseMinorUnits(amountMinorUnits);
       if (amount === null || amount === 0n) {
         return res.status(400).json({ error: 'amountMinorUnits must be a positive minor-unit string' });
+      }
+      const maxCap = AdminService.getAdjustmentMaxMinorUnits();
+      if (amount > maxCap) {
+        return res.status(400).json({
+          error: `amountMinorUnits exceeds the maximum single-adjustment cap (${maxCap.toString()})`
+        });
+      }
+      if (userId === req.user.id) {
+        await audit(req, 'ledger.adjustment', {
+          targetType: 'user',
+          targetId: userId,
+          outcome: 'DENIED',
+          metadata: { reason: 'self_adjustment_blocked', reference: reference.trim() }
+        }).catch(() => {});
+        return res.status(403).json({
+          error: 'Administrators cannot post ledger adjustments to their own account'
+        });
       }
 
       const target = await prisma.user.findUnique({ where: { id: userId } });
@@ -1398,10 +1418,26 @@ adminRouter.post(
         userId,
         amountMinorUnits: amount,
         direction,
-        reason: typeof reason === 'string' ? reason : null,
+        reason: reason.trim(),
         reference: reference.trim(),
         actorId: req.user.id
       });
+
+      if (result.status === 'PENDING_APPROVAL') {
+        await audit(req, 'ledger.adjustment.proposed', {
+          targetType: 'user',
+          targetId: userId,
+          metadata: {
+            direction,
+            amountMinorUnits: amount.toString(),
+            reference: reference.trim(),
+            reason: reason.trim(),
+            status: 'PENDING_APPROVAL'
+          }
+        });
+        return res.status(202).json({ status: 'PENDING_APPROVAL', adjustment: result });
+      }
+
       await audit(req, 'ledger.adjustment', {
         targetType: 'user',
         targetId: userId,
@@ -1409,13 +1445,103 @@ adminRouter.post(
           direction,
           amountMinorUnits: amount.toString(),
           reference: reference.trim(),
+          reason: reason.trim(),
           transactionId: result.transactionId
         }
       });
       res.status(201).json({ adjustment: result });
     } catch (error) {
-      if (error.name === 'InvalidAmountError') return res.status(400).json({ error: error.message });
+      if (
+        error.name === 'InvalidAmountError' ||
+        error.name === 'LedgerAdjustmentReasonRequiredError' ||
+        error.name === 'LedgerAdjustmentCapExceededError'
+      ) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error.name === 'LedgerSelfAdjustmentError') {
+        return res.status(403).json({ error: error.message });
+      }
+      if (error.name === 'LedgerAdjustmentApprovalError') {
+        return res.status(error.statusCode || 409).json({ error: error.message });
+      }
       if (error.name === 'InsufficientFundsError') return res.status(422).json({ error: error.message });
+      next(error);
+    }
+  }
+);
+
+adminRouter.post(
+  '/ledger/adjustments/:reference/approve',
+  requirePermission(PERMISSIONS.LEDGER_ADJUST),
+  async (req, res, next) => {
+    try {
+      const reference = req.params.reference?.trim();
+      const { note } = req.body ?? {};
+      const result = await AdminService.approveAdjustment({
+        reference,
+        approverId: req.user.id,
+        note: typeof note === 'string' ? note.trim() : null
+      });
+      await audit(req, 'ledger.adjustment.approve', {
+        targetType: 'ledger-adjustment',
+        targetId: reference,
+        metadata: {
+          reference,
+          transactionId: result.transactionId,
+          proposedBy: result.proposedBy,
+          approvedBy: req.user.id,
+          note: note ?? null
+        }
+      });
+      res.status(201).json({ adjustment: result });
+    } catch (error) {
+      if (error.name === 'ResourceNotFoundError') return res.status(404).json({ error: error.message });
+      if (error.name === 'LedgerSelfAdjustmentError' || (error.name === 'LedgerAdjustmentApprovalError' && error.statusCode === 403)) {
+        await audit(req, 'ledger.adjustment.approve', {
+          targetType: 'ledger-adjustment',
+          targetId: req.params.reference,
+          outcome: 'DENIED',
+          metadata: { reason: error.message }
+        }).catch(() => {});
+        return res.status(403).json({ error: error.message });
+      }
+      if (error.name === 'LedgerAdjustmentApprovalError') {
+        return res.status(error.statusCode || 409).json({ error: error.message });
+      }
+      if (error.name === 'InsufficientFundsError') return res.status(422).json({ error: error.message });
+      next(error);
+    }
+  }
+);
+
+adminRouter.post(
+  '/ledger/adjustments/:reference/reject',
+  requirePermission(PERMISSIONS.LEDGER_ADJUST),
+  async (req, res, next) => {
+    try {
+      const reference = req.params.reference?.trim();
+      const { reason } = req.body ?? {};
+      const result = await AdminService.rejectAdjustment({
+        reference,
+        reviewerId: req.user.id,
+        reason
+      });
+      await audit(req, 'ledger.adjustment.reject', {
+        targetType: 'ledger-adjustment',
+        targetId: reference,
+        metadata: {
+          reference,
+          rejectedBy: req.user.id,
+          reason
+        }
+      });
+      res.json({ adjustment: result });
+    } catch (error) {
+      if (error.name === 'ResourceNotFoundError') return res.status(404).json({ error: error.message });
+      if (error.name === 'LedgerAdjustmentReasonRequiredError') return res.status(400).json({ error: error.message });
+      if (error.name === 'LedgerAdjustmentApprovalError') {
+        return res.status(error.statusCode || 409).json({ error: error.message });
+      }
       next(error);
     }
   }

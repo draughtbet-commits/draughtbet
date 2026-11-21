@@ -25,6 +25,51 @@ export class ResourceNotFoundError extends Error {
   }
 }
 
+export class LedgerSelfAdjustmentError extends Error {
+  constructor(message = 'Administrators cannot post or approve ledger adjustments for their own account') {
+    super(message);
+    this.name = 'LedgerSelfAdjustmentError';
+    this.statusCode = 403;
+  }
+}
+
+export class LedgerAdjustmentReasonRequiredError extends Error {
+  constructor(message = 'A non-empty reason is required for all ledger adjustments') {
+    super(message);
+    this.name = 'LedgerAdjustmentReasonRequiredError';
+    this.statusCode = 400;
+  }
+}
+
+export class LedgerAdjustmentCapExceededError extends Error {
+  constructor(message = 'Ledger adjustment amount exceeds the maximum per-adjustment cap') {
+    super(message);
+    this.name = 'LedgerAdjustmentCapExceededError';
+    this.statusCode = 400;
+  }
+}
+
+export class LedgerAdjustmentApprovalError extends Error {
+  constructor(message = 'Invalid ledger adjustment approval state', statusCode = 403) {
+    super(message);
+    this.name = 'LedgerAdjustmentApprovalError';
+    this.statusCode = statusCode;
+  }
+}
+
+export const DEFAULT_ADJUSTMENT_MAX_MINOR = 100_000_000n; // ₦1,000,000 (100,000,000 kobo)
+export const DEFAULT_ADJUSTMENT_APPROVAL_THRESHOLD_MINOR = 5_000_000n; // ₦50,000 (5,000,000 kobo)
+
+const parseConfigBigInt = (raw, fallback) => {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const str = String(raw).trim();
+  if (!/^\d+$/.test(str)) return fallback;
+  const val = BigInt(str);
+  return val >= 0n ? val : fallback;
+};
+
+const pendingAdjustmentProposals = new Map();
+
 const serializeSaferPlayProfile = (profile) => {
   if (!profile) return null;
   const depositLimit = profile.depositLimitMinorUnits?.toString() ?? null;
@@ -1208,11 +1253,33 @@ export class AdminService {
     };
   }
 
+  static getAdjustmentMaxMinorUnits() {
+    return parseConfigBigInt(process.env.LEDGER_ADJUSTMENT_MAX_MINOR, DEFAULT_ADJUSTMENT_MAX_MINOR);
+  }
+
+  static getAdjustmentApprovalThresholdMinorUnits() {
+    return parseConfigBigInt(
+      process.env.LEDGER_ADJUSTMENT_APPROVAL_THRESHOLD_MINOR,
+      DEFAULT_ADJUSTMENT_APPROVAL_THRESHOLD_MINOR
+    );
+  }
+
+  static clearPendingAdjustments() {
+    pendingAdjustmentProposals.clear();
+  }
+
   /**
    * Admin money corrections. The ONLY sanctioned path to move a player's money
    * without a deposit/withdrawal/game event. Balanced double-entry, idempotent
    * per reference, and it writes the wallet.updated outbox row atomically so the
    * player's socket push fires exactly once.
+   *
+   * Security controls (FIN-02 / FIN-03):
+   * - Requires a non-empty reason
+   * - Blocks self-adjustment (actorId === userId)
+   * - Enforces configurable maximum per-adjustment cap (LEDGER_ADJUSTMENT_MAX_MINOR)
+   * - Enforces Maker-Checker dual approval above threshold (LEDGER_ADJUSTMENT_APPROVAL_THRESHOLD_MINOR)
+   * - Acquires lockWalletForUpdate(tx, userId) before checking balance / posting entries
    */
   static async postAdjustment({
     userId,
@@ -1221,8 +1288,60 @@ export class AdminService {
     reason = null,
     reference,
     actorId = null,
-    currency = 'NGN'
+    approverId = null,
+    currency = 'NGN',
+    bypassApprovalThreshold = false
   }) {
+    if (typeof reason !== 'string' || reason.trim() === '') {
+      throw new LedgerAdjustmentReasonRequiredError();
+    }
+    const cleanReason = reason.trim();
+
+    if (actorId && userId === actorId) {
+      throw new LedgerSelfAdjustmentError();
+    }
+    if (approverId && userId === approverId) {
+      throw new LedgerSelfAdjustmentError();
+    }
+
+    const amount = BigInt(amountMinorUnits);
+    const maxCap = AdminService.getAdjustmentMaxMinorUnits();
+    if (amount > maxCap) {
+      throw new LedgerAdjustmentCapExceededError(
+        `Adjustment amount (${amount.toString()}) exceeds maximum single-adjustment cap (${maxCap.toString()})`
+      );
+    }
+
+    const threshold = AdminService.getAdjustmentApprovalThresholdMinorUnits();
+    if (!bypassApprovalThreshold && amount > threshold) {
+      const existing = pendingAdjustmentProposals.get(reference);
+      if (existing && existing.status === 'PENDING_APPROVAL') {
+        return existing;
+      }
+      if (existing && existing.status !== 'PENDING_APPROVAL') {
+        throw new LedgerAdjustmentApprovalError(
+          `Adjustment reference '${reference}' was already ${existing.status.toLowerCase()}`,
+          409
+        );
+      }
+
+      const proposal = {
+        status: 'PENDING_APPROVAL',
+        requiresApproval: true,
+        reference,
+        userId,
+        amountMinorUnits: amount.toString(),
+        direction,
+        reason: cleanReason,
+        proposedBy: actorId,
+        currency,
+        thresholdMinorUnits: threshold.toString(),
+        createdAt: new Date().toISOString()
+      };
+      pendingAdjustmentProposals.set(reference, proposal);
+      return proposal;
+    }
+
     return prisma.$transaction(async (tx) => {
       await tx.wallet.upsert({
         where: { userId },
@@ -1233,9 +1352,9 @@ export class AdminService {
 
       const { transaction } = await postAdjustment(tx, {
         userId,
-        amountMinorUnits,
+        amountMinorUnits: amount,
         direction,
-        reason,
+        reason: cleanReason,
         reference,
         actorId,
         currency
@@ -1247,18 +1366,91 @@ export class AdminService {
         walletId: wallet.id,
         currency,
         type: 'ADJUSTMENT',
-        amountMinorUnits,
+        amountMinorUnits: amount,
         dedupeKey: `wallet:adjustment:${transaction.id}`
       });
 
       const available = await getLedgerAvailable(tx, userId, currency);
       return {
+        status: 'COMPLETED',
         transactionId: transaction.id,
         reference,
         direction,
+        reason: cleanReason,
+        proposedBy: actorId,
+        approvedBy: approverId,
         available: available.toString()
       };
     });
+  }
+
+  static async approveAdjustment({ reference, approverId, note = null }) {
+    const proposal = pendingAdjustmentProposals.get(reference);
+    if (!proposal) {
+      throw new ResourceNotFoundError(`Pending ledger adjustment '${reference}' not found`);
+    }
+    if (proposal.status !== 'PENDING_APPROVAL') {
+      throw new LedgerAdjustmentApprovalError(
+        `Ledger adjustment '${reference}' is already ${proposal.status.toLowerCase()}`,
+        409
+      );
+    }
+    if (!approverId) {
+      throw new LedgerAdjustmentApprovalError('Approver identity is required', 403);
+    }
+    if (proposal.proposedBy && proposal.proposedBy === approverId) {
+      throw new LedgerAdjustmentApprovalError(
+        'Maker-Checker violation: proposer cannot approve their own ledger adjustment',
+        403
+      );
+    }
+    if (proposal.userId === approverId) {
+      throw new LedgerSelfAdjustmentError();
+    }
+
+    proposal.status = 'PROCESSING';
+    try {
+      const result = await AdminService.postAdjustment({
+        userId: proposal.userId,
+        amountMinorUnits: BigInt(proposal.amountMinorUnits),
+        direction: proposal.direction,
+        reason: proposal.reason,
+        reference: proposal.reference,
+        actorId: proposal.proposedBy,
+        approverId,
+        currency: proposal.currency || 'NGN',
+        bypassApprovalThreshold: true
+      });
+      proposal.status = 'APPROVED';
+      proposal.approvedBy = approverId;
+      proposal.approvalNote = note;
+      proposal.approvedAt = new Date().toISOString();
+      return result;
+    } catch (err) {
+      proposal.status = 'PENDING_APPROVAL';
+      throw err;
+    }
+  }
+
+  static async rejectAdjustment({ reference, reviewerId, reason = null }) {
+    const proposal = pendingAdjustmentProposals.get(reference);
+    if (!proposal) {
+      throw new ResourceNotFoundError(`Pending ledger adjustment '${reference}' not found`);
+    }
+    if (proposal.status !== 'PENDING_APPROVAL') {
+      throw new LedgerAdjustmentApprovalError(
+        `Ledger adjustment '${reference}' is already ${proposal.status.toLowerCase()}`,
+        409
+      );
+    }
+    if (typeof reason !== 'string' || reason.trim() === '') {
+      throw new LedgerAdjustmentReasonRequiredError('A non-empty rejection reason is required');
+    }
+    proposal.status = 'REJECTED';
+    proposal.rejectedBy = reviewerId;
+    proposal.rejectionReason = reason.trim();
+    proposal.rejectedAt = new Date().toISOString();
+    return { ...proposal };
   }
 
   /**

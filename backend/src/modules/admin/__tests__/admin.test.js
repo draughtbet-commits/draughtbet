@@ -337,19 +337,126 @@ describe('admin roles routes', () => {
 });
 
 describe('admin ledger adjustments', () => {
-  it('rejects a missing reference and a bad direction', async () => {
+  it('rejects a missing reference, missing reason, and a bad direction', async () => {
     const token = await asRole('FINANCE');
     const missing = await request(app)
       .post('/api/v1/admin/ledger/adjustments')
       .set('Authorization', `Bearer ${token}`)
-      .send({ userId: 'u1', amountMinorUnits: '1000', direction: 'CREDIT' });
+      .send({ userId: 'u1', amountMinorUnits: '1000', direction: 'CREDIT', reason: 'test reason' });
     expect(missing.status).toBe(400);
+
+    const missingReason = await request(app)
+      .post('/api/v1/admin/ledger/adjustments')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ userId: 'u1', amountMinorUnits: '1000', direction: 'CREDIT', reference: 'r-no-reason' });
+    expect(missingReason.status).toBe(400);
+    expect(missingReason.body.error).toMatch(/reason is required/i);
 
     const badDir = await request(app)
       .post('/api/v1/admin/ledger/adjustments')
       .set('Authorization', `Bearer ${token}`)
-      .send({ userId: 'u1', amountMinorUnits: '1000', direction: 'SIDEWAYS', reference: 'r-1' });
+      .send({ userId: 'u1', amountMinorUnits: '1000', direction: 'SIDEWAYS', reference: 'r-1', reason: 'test reason' });
     expect(badDir.status).toBe(400);
+  });
+
+  it('FIN-02: blocks self-adjustment (admin adjusting their own userId) with 403 and DENIED audit log', async () => {
+    const token = await asRole('FINANCE');
+    const res = await request(app)
+      .post('/api/v1/admin/ledger/adjustments')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        userId: 'caller',
+        amountMinorUnits: '10000',
+        direction: 'CREDIT',
+        reference: 'r-self-1',
+        reason: 'Self credit attempt'
+      });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toMatch(/own account/i);
+    expect(auditModule.recordAdminAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'ledger.adjustment',
+        outcome: 'DENIED',
+        targetId: 'caller'
+      })
+    );
+  });
+
+  it('FIN-02: enforces configurable per-adjustment cap (default 100,000,000 kobo / ₦1,000,000)', async () => {
+    const token = await asRole('FINANCE');
+    const overDefaultCap = await request(app)
+      .post('/api/v1/admin/ledger/adjustments')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        userId: 'u1',
+        amountMinorUnits: '100000001',
+        direction: 'CREDIT',
+        reference: 'r-cap-1',
+        reason: 'Over 1M Naira cap'
+      });
+    expect(overDefaultCap.status).toBe(400);
+    expect(overDefaultCap.body.error).toMatch(/maximum single-adjustment cap/i);
+  });
+
+  it('FIN-02: enforces Maker-Checker approval above threshold (default 5,000,000 kobo / ₦50,000)', async () => {
+    const { AdminService } = await import('../service.js');
+    AdminService.clearPendingAdjustments();
+
+    const proposerToken = await asRole('FINANCE');
+    mockPrisma.user.findUnique
+      .mockResolvedValueOnce(adminUser)
+      .mockResolvedValueOnce({ id: 'u1' });
+
+    // 1. Propose ₦60,000 (6,000,000 kobo > 5,000,000 threshold) -> 202 PENDING_APPROVAL
+    const proposed = await request(app)
+      .post('/api/v1/admin/ledger/adjustments')
+      .set('Authorization', `Bearer ${proposerToken}`)
+      .send({
+        userId: 'u1',
+        amountMinorUnits: '6000000',
+        direction: 'CREDIT',
+        reference: 'r-mc-60k',
+        reason: 'High-value dispute compensation'
+      });
+    expect(proposed.status).toBe(202);
+    expect(proposed.body.status).toBe('PENDING_APPROVAL');
+    expect(proposed.body.adjustment.proposedBy).toBe('caller');
+
+    // 2. Proposer attempting to self-approve -> 403 Maker-Checker violation
+    const selfApprove = await request(app)
+      .post('/api/v1/admin/ledger/adjustments/r-mc-60k/approve')
+      .set('Authorization', `Bearer ${proposerToken}`)
+      .send({ note: 'Self-approve attempt' });
+    expect(selfApprove.status).toBe(403);
+    expect(selfApprove.body.error).toMatch(/Maker-Checker violation/i);
+
+    // 3. Independent second admin approves -> executes ledger posting and returns 201
+    const spy = jest.spyOn(AdminService, 'postAdjustment').mockResolvedValueOnce({
+      status: 'COMPLETED',
+      transactionId: 'ltx-approved-1',
+      reference: 'r-mc-60k',
+      direction: 'CREDIT',
+      proposedBy: 'caller',
+      approvedBy: 'checker-2',
+      available: '6000000'
+    });
+
+    const checkerUser = { id: 'checker-2', email: 'checker2@draughtbet.com', isBanned: false };
+    const { AuthService } = await import('../../auth/service.js');
+    const { accessToken: checkerToken } = await AuthService.issueTokens('checker-2');
+    mockPrisma.user.findUnique.mockResolvedValueOnce(checkerUser);
+    mockPrisma.adminRoleAssignment.findMany.mockResolvedValueOnce([
+      { role: { name: 'SUPER_ADMIN' } }
+    ]);
+
+    const approved = await request(app)
+      .post('/api/v1/admin/ledger/adjustments/r-mc-60k/approve')
+      .set('Authorization', `Bearer ${checkerToken}`)
+      .send({ note: 'Verified supporting dispute evidence' });
+    expect(approved.status).toBe(201);
+    expect(approved.body.adjustment.transactionId).toBe('ltx-approved-1');
+    spy.mockRestore();
   });
 
   it('maps an overdraft to 422 while leaving the books untouched', async () => {
@@ -366,7 +473,7 @@ describe('admin ledger adjustments', () => {
     const res = await request(app)
       .post('/api/v1/admin/ledger/adjustments')
       .set('Authorization', `Bearer ${token}`)
-      .send({ userId: 'u1', amountMinorUnits: '1000', direction: 'DEBIT', reference: 'r-9' });
+      .send({ userId: 'u1', amountMinorUnits: '1000', direction: 'DEBIT', reference: 'r-9', reason: 'overdraft test' });
 
     expect(res.status).toBe(422);
     expect(res.body.error).toBe('Insufficient funds');
