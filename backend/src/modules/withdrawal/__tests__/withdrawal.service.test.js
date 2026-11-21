@@ -208,6 +208,57 @@ describe('WithdrawalService — request/reserve path', () => {
     await expect(service.requestWithdrawal('user-1', 100000n, 'has space keys')).rejects.toThrow('Invalid idempotency key');
     expect(mockPrisma.$queryRaw).not.toHaveBeenCalled();
   });
+
+  it('FIN-05: enforces min, max, and rolling 24h daily withdrawal limits from active config under wallet lock', async () => {
+    mockPrisma.platformConfigVersion = {
+      findFirst: jest.fn(async () => ({
+        status: 'ACTIVE',
+        version: 2,
+        payload: {
+          financial: {
+            minWithdrawalMinorUnits: '200000', // ₦2,000
+            maxWithdrawalMinorUnits: '5000000', // ₦50,000
+            dailyWithdrawalCeilingMinorUnits: '10000000' // ₦100,000
+          }
+        }
+      }))
+    };
+    mockPrisma.withdrawal.aggregate = jest.fn(async () => ({
+      _sum: { amountMinorUnits: 0n }
+    }));
+
+    // 1. Below minWithdrawalMinorUnits (150,000 < 200,000)
+    await expect(service.requestWithdrawal('user-1', 150000n)).rejects.toThrow(
+      /minimum withdrawal limit/i
+    );
+    // Wallet lock MUST have been acquired before checking limits
+    expect(mockPrisma.$queryRaw).toHaveBeenCalled();
+
+    // 2. Above maxWithdrawalMinorUnits (6,000,000 > 5,000,000)
+    await expect(service.requestWithdrawal('user-1', 6000000n)).rejects.toThrow(
+      /maximum single withdrawal limit/i
+    );
+
+    // 3. Exceeds rolling 24h dailyWithdrawalCeilingMinorUnits (7,500,000 existing + 3,000,000 new > 10,000,000)
+    mockPrisma.withdrawal.aggregate.mockResolvedValueOnce({
+      _sum: { amountMinorUnits: 7500000n }
+    });
+    await expect(service.requestWithdrawal('user-1', 3000000n)).rejects.toThrow(
+      /24-hour withdrawal limit/i
+    );
+    expect(mockPrisma.withdrawal.create).not.toHaveBeenCalled();
+
+    // 4. Within min, max, and daily ceiling (7,500,000 existing + 2,500,000 new <= 10,000,000) -> succeeds
+    mockPrisma.withdrawal.aggregate.mockResolvedValueOnce({
+      _sum: { amountMinorUnits: 7500000n }
+    });
+    const okRow = await service.requestWithdrawal('user-1', 2500000n);
+    expect(okRow.status).toBe('PENDING_REVIEW');
+    expect(okRow.amountMinorUnits).toBe('2500000');
+
+    delete mockPrisma.platformConfigVersion;
+    delete mockPrisma.withdrawal.aggregate;
+  });
 });
 
 describe('WithdrawalService — provider-gated payout transitions', () => {

@@ -195,7 +195,7 @@ walletRouter.post('/withdrawal-request', requireAuth, async (req, res, next) => 
     if (['InvalidAmountError', 'InvalidIdempotencyKeyError'].includes(error.name)) {
       return res.status(400).json({ error: error.message });
     }
-    if (['BankAccountRequiredError', 'BankAccountNotVerifiedError', 'BankAccountNotFoundError'].includes(error.name)) {
+    if (['BankAccountRequiredError', 'BankAccountNotVerifiedError', 'BankAccountNotFoundError', 'WithdrawalLimitExceededError'].includes(error.name)) {
       return res.status(422).json({ error: error.message });
     }
     if (['EligibilityRequiredError', 'CountryNotAllowedError', 'AgeNotVerifiedError', 'KycRequiredError', 'AccountRestrictedError', 'SelfExcludedError'].includes(error.name)) {

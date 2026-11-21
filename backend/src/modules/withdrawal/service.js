@@ -67,6 +67,21 @@ export class WithdrawalMakerCheckerError extends Error {
   }
 }
 
+export class WithdrawalLimitExceededError extends Error {
+  constructor(message = 'Withdrawal amount violates platform withdrawal limits') {
+    super(message);
+    this.name = 'WithdrawalLimitExceededError';
+    this.status = 422;
+  }
+}
+
+const parsePositiveConfigBigInt = (raw) => {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const str = String(raw).trim();
+  if (!/^[1-9]\d*$/.test(str)) return null;
+  return BigInt(str);
+};
+
 export const WITHDRAWAL_STATUSES = Object.freeze([
   'PENDING_REVIEW',
   'APPROVED',
@@ -159,7 +174,11 @@ export class WithdrawalService {
           if (existing) return toPayload(existing);
         }
 
-        // 2. Payout destination must be a provider-verified account.
+        // 2. FIN-05: Enforce min, max, and rolling 24h daily withdrawal limits from
+        //    active platform configuration under the wallet row lock.
+        await this.enforceWithdrawalLimits(tx, userId, amount);
+
+        // 3. Payout destination must be a provider-verified account.
         const bankAccount = await this.pickVerifiedBankAccount(tx, userId, bankAccountId);
 
         // 3. Ledger PLAYER_AVAILABLE net must cover the request. Debits are
@@ -223,6 +242,60 @@ export class WithdrawalService {
         if (existing) return toPayload(existing);
       }
       throw error;
+    }
+  }
+
+  async enforceWithdrawalLimits(tx, userId, amount) {
+    let fin = null;
+    if (typeof tx?.platformConfigVersion?.findFirst === 'function') {
+      try {
+        const activeRow = await tx.platformConfigVersion.findFirst({
+          where: { status: 'ACTIVE' },
+          orderBy: { version: 'desc' }
+        });
+        fin = activeRow?.payload?.financial ?? null;
+      } catch {
+        fin = null;
+      }
+    }
+
+    const minWd =
+      parsePositiveConfigBigInt(fin?.minWithdrawalMinorUnits) ??
+      parsePositiveConfigBigInt(process.env.MIN_WITHDRAWAL_MINOR_UNITS);
+    const maxWd =
+      parsePositiveConfigBigInt(fin?.maxWithdrawalMinorUnits) ??
+      parsePositiveConfigBigInt(process.env.MAX_WITHDRAWAL_MINOR_UNITS);
+    const dailyCeiling =
+      parsePositiveConfigBigInt(
+        fin?.dailyWithdrawalCeilingMinorUnits ?? fin?.dailyWithdrawalLimitMinorUnits
+      ) ?? parsePositiveConfigBigInt(process.env.DAILY_WITHDRAWAL_CEILING_MINOR_UNITS);
+
+    if (minWd !== null && amount < minWd) {
+      throw new WithdrawalLimitExceededError(
+        `Withdrawal amount (${amount.toString()}) is below the minimum withdrawal limit (${minWd.toString()})`
+      );
+    }
+    if (maxWd !== null && amount > maxWd) {
+      throw new WithdrawalLimitExceededError(
+        `Withdrawal amount (${amount.toString()}) exceeds the maximum single withdrawal limit (${maxWd.toString()})`
+      );
+    }
+    if (dailyCeiling !== null && typeof tx?.withdrawal?.aggregate === 'function') {
+      const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const agg = await tx.withdrawal.aggregate({
+        where: {
+          userId,
+          status: { in: ['PENDING_REVIEW', 'APPROVED', 'PROCESSING', 'COMPLETED'] },
+          createdAt: { gte: since }
+        },
+        _sum: { amountMinorUnits: true }
+      });
+      const used24h = BigInt(agg?._sum?.amountMinorUnits ?? 0n);
+      if (used24h + amount > dailyCeiling) {
+        throw new WithdrawalLimitExceededError(
+          `Withdrawal would exceed the 24-hour withdrawal limit (${dailyCeiling.toString()})`
+        );
+      }
     }
   }
 
