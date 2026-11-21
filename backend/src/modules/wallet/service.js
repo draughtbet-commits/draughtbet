@@ -8,7 +8,6 @@ import {
 } from '../../services/ledgerService.js';
 import { lockWalletForUpdate } from '../../services/matchService.js';
 import { enqueueWalletUpdated, enqueueNotificationDelivery } from '../../services/outboxService.js';
-import { enforceDepositLimit } from '../saferPlay/service.js';
 
 // Canonical money contract: a non-negative bounded minor-unit integer accepted
 // as a plain-digit string or number. Rejects floats, signs, exponent notation,
@@ -99,7 +98,10 @@ export const createDepositIntent = async (userId, amountMinorUnits, gateway, ema
       typeof tx.saferPlayProfile?.findUnique === 'function' &&
       typeof tx.depositIntent?.aggregate === 'function'
     ) {
-      await enforceDepositLimit(tx, userId, amount);
+      const { enforceDepositLimit } = await import('../saferPlay/service.js');
+      if (typeof enforceDepositLimit === 'function') {
+        await enforceDepositLimit(tx, userId, amount);
+      }
     }
     return tx.depositIntent.create({
       data: {

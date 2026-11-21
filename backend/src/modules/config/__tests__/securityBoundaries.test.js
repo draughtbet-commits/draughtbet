@@ -200,4 +200,25 @@ describe('Security Boundaries & RBAC Authority', () => {
       ).rejects.toThrow(ImmutableVersionError);
     });
   });
+
+  describe('AUTHZ-02: Domain Permission Enforcement Across Config Lifecycle', () => {
+    it('blocks GAME_OPERATIONS from modifying, deleting, submitting, or approving FINANCIAL domain drafts/versions', async () => {
+      const { checkDomainPermissions } = await import('../controller.js');
+      const { CONFIG_DOMAINS } = await import('../schema.js');
+
+      const gameOpsOnFinancial = checkDomainPermissions(
+        ['GAME_OPERATIONS'],
+        [CONFIG_DOMAINS.FINANCIAL]
+      );
+      expect(gameOpsOnFinancial.allowed).toBe(false);
+      expect(gameOpsOnFinancial.unauthorizedDomains).toEqual([CONFIG_DOMAINS.FINANCIAL]);
+
+      const financeOnFinancial = checkDomainPermissions(
+        ['FINANCE'],
+        [CONFIG_DOMAINS.FINANCIAL]
+      );
+      expect(financeOnFinancial.allowed).toBe(true);
+      expect(financeOnFinancial.unauthorizedDomains).toEqual([]);
+    });
+  });
 });

@@ -1114,3 +1114,38 @@ describe('AUTHZ-01: ban/unban privilege escalation & self-ban guards', () => {
     spy.mockRestore();
   });
 });
+
+describe('AUTHZ-03: self-review guards on dispute adjudication and safer-play lifts', () => {
+  it('blocks an admin from deciding a dispute they raised or participated in (403)', async () => {
+    const token = await asRole('SUPPORT');
+    mockPrisma.disputeCase.findUnique.mockResolvedValueOnce({
+      id: 'd-self',
+      status: 'OPEN',
+      raisedBy: 'caller',
+      match: { playerLightId: 'caller', playerDarkId: 'u-2' }
+    });
+
+    const res = await request(app)
+      .post('/api/v1/admin/disputes/d-self/decide')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ status: 'RESOLVED', resolution: 'Self refund' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toMatch(/cannot adjudicate a dispute they raised or participated in/i);
+    expect(mockPrisma.disputeCase.update).not.toHaveBeenCalled();
+  });
+
+  it('blocks an admin from clearing timeout or ending self-exclusion on their own account (403)', async () => {
+    const token = await asRole('RISK_COMPLIANCE');
+
+    const clearTimeoutRes = await request(app)
+      .post('/api/v1/admin/safer-play/caller/clear-timeout')
+      .set('Authorization', `Bearer ${token}`);
+    expect(clearTimeoutRes.status).toBe(403);
+
+    const endSelfExclRes = await request(app)
+      .post('/api/v1/admin/safer-play/caller/end-self-exclusion')
+      .set('Authorization', `Bearer ${token}`);
+    expect(endSelfExclRes.status).toBe(403);
+  });
+});

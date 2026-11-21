@@ -1116,8 +1116,32 @@ adminRouter.post(
       if (typeof resolution !== 'string' || resolution.trim() === '') {
         return res.status(400).json({ error: 'resolution is required' });
       }
-      const existing = await prisma.disputeCase.findUnique({ where: { id: req.params.id } });
+      const existing = await prisma.disputeCase.findUnique({
+        where: { id: req.params.id },
+        include: {
+          match: {
+            select: {
+              playerLightId: true,
+              playerDarkId: true
+            }
+          }
+        }
+      });
       if (!existing) return res.status(404).json({ error: 'Dispute case not found' });
+      if (
+        existing.raisedBy === req.user.id ||
+        existing.match?.playerLightId === req.user.id ||
+        existing.match?.playerDarkId === req.user.id
+      ) {
+        await audit(req, 'dispute.decide.self_review_blocked', {
+          outcome: 'DENIED',
+          targetType: 'dispute',
+          targetId: req.params.id
+        });
+        return res.status(403).json({
+          error: 'Administrators cannot adjudicate a dispute they raised or participated in'
+        });
+      }
       if (!['OPEN', 'UNDER_REVIEW'].includes(existing.status)) {
         return res.status(409).json({ error: 'Dispute is already decided' });
       }
@@ -1325,6 +1349,16 @@ adminRouter.post(
   requirePermission(PERMISSIONS.SAFER_PLAY_LIFT),
   async (req, res, next) => {
     try {
+      if (req.params.userId === req.user.id) {
+        await audit(req, 'safer-play.self_action_blocked', {
+          outcome: 'DENIED',
+          targetType: 'user',
+          targetId: req.params.userId
+        });
+        return res.status(403).json({
+          error: 'Administrators cannot modify safer-play restrictions on their own account'
+        });
+      }
       const target = await prisma.user.findUnique({ where: { id: req.params.userId } });
       if (!target) return res.status(404).json({ error: 'User not found' });
       const {
@@ -1613,6 +1647,16 @@ adminRouter.post(
   requirePermission(PERMISSIONS.SAFER_PLAY_LIFT),
   async (req, res, next) => {
     try {
+      if (req.params.userId === req.user.id) {
+        await audit(req, 'safer-play.clear-timeout.self_blocked', {
+          outcome: 'DENIED',
+          targetType: 'user',
+          targetId: req.params.userId
+        });
+        return res.status(403).json({
+          error: 'Administrators cannot lift safer-play restrictions on their own account'
+        });
+      }
       const target = await prisma.user.findUnique({ where: { id: req.params.userId } });
       if (!target) return res.status(404).json({ error: 'User not found' });
       const profile = await clearTimeoutByAdmin(req.params.userId, { actorId: req.user.id });
@@ -1633,6 +1677,16 @@ adminRouter.post(
   requirePermission(PERMISSIONS.SAFER_PLAY_LIFT),
   async (req, res, next) => {
     try {
+      if (req.params.userId === req.user.id) {
+        await audit(req, 'safer-play.end-self-exclusion.self_blocked', {
+          outcome: 'DENIED',
+          targetType: 'user',
+          targetId: req.params.userId
+        });
+        return res.status(403).json({
+          error: 'Administrators cannot lift safer-play restrictions on their own account'
+        });
+      }
       const target = await prisma.user.findUnique({ where: { id: req.params.userId } });
       if (!target) return res.status(404).json({ error: 'User not found' });
       const profile = await endSelfExclusionByAdmin(req.params.userId, { actorId: req.user.id });
