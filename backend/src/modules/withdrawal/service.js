@@ -572,6 +572,9 @@ export class WithdrawalService {
    */
   async releaseWithdrawal(withdrawalId, { failureReason, adminId } = {}) {
     return await prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT id FROM "Withdrawal" WHERE id = ${withdrawalId} FOR UPDATE`;
+      }
       const w = await tx.withdrawal.findUnique({ where: { id: withdrawalId } });
       if (!w) throw new WithdrawalNotFoundError();
       if (w.status === 'RELEASED') return toPayload(w);
@@ -583,14 +586,25 @@ export class WithdrawalService {
         );
       }
 
-      const updated = await tx.withdrawal.update({
-        where: { id: w.id },
+      const claimed = await tx.withdrawal.updateMany({
+        where: { id: w.id, status: { in: [...RELEASABLE_STATUSES] } },
         data: {
           status: 'RELEASED',
           ...(failureReason ? { failureReason } : {}),
           ...(adminId ? { reviewedBy: adminId, reviewedAt: new Date() } : {})
         }
       });
+      if (claimed.count !== 1) {
+        const latest = await tx.withdrawal.findUnique({ where: { id: w.id } });
+        if (latest?.status === 'RELEASED') return toPayload(latest);
+        throw new WithdrawalStateError(
+          latest?.status === 'PROCESSING'
+            ? 'Resolve the payout result before releasing a PROCESSING withdrawal'
+            : `Withdrawal in ${latest?.status ?? 'current state'} cannot be released`
+        );
+      }
+
+      const updated = await tx.withdrawal.findUnique({ where: { id: w.id } });
 
       await postWithdrawalRelease(tx, {
         withdrawalId: w.id,

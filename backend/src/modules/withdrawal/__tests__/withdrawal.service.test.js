@@ -336,4 +336,87 @@ describe('WithdrawalService — provider-gated payout transitions', () => {
     await expect(service.releaseWithdrawal('wd-1')).rejects.toThrow(/Resolve the payout result/);
     expect(mockPrisma.ledgerTransaction.create).not.toHaveBeenCalled();
   });
+
+  it('FIN-01: concurrent beginPayout vs rejectWithdrawal allows at most one winner and never both pays out and refunds', async () => {
+    let liveRow = withdrawalRow({ status: 'APPROVED', reviewedBy: 'admin-1' });
+    const ledgerPostings = [];
+    const provider = {
+      initiatePayout: jest.fn(async () => ({ providerRef: 'TRF_live_123' }))
+    };
+    const racingService = new WithdrawalService({ providers: { PAYSTACK: provider } });
+    mockPrisma.bankAccount.findUnique.mockResolvedValue(verifiedBank);
+    mockPrisma.wallet.findUnique.mockResolvedValue(makeWallet());
+    mockPrisma.notification.create.mockResolvedValue({ id: 'notif-race' });
+
+    // Interleave at the exact TOCTOU window:
+    // 1. Both beginPayout and releaseWithdrawal read status = 'APPROVED'
+    // 2. beginPayout's CAS updateMany transitions row APPROVED -> PROCESSING
+    // 3. releaseWithdrawal then attempts its status update to RELEASED
+    let releaseReadGate;
+    const releaseReadReady = new Promise((r) => {
+      releaseReadGate = r;
+    });
+    let inTx = false;
+    mockPrisma.$transaction.mockImplementation(async (cb) => {
+      inTx = true;
+      return cb(mockPrisma);
+    });
+
+    mockPrisma.withdrawal.findUnique.mockImplementation(async () => {
+      if (inTx) {
+        inTx = false;
+        const snapshot = { ...liveRow, status: 'APPROVED' };
+        await releaseReadReady;
+        return snapshot;
+      }
+      return { ...liveRow };
+    });
+
+    mockPrisma.withdrawal.updateMany.mockImplementation(async ({ where, data }) => {
+      const statusMatch =
+        typeof where.status === 'string'
+          ? liveRow.status === where.status
+          : Array.isArray(where.status?.in)
+            ? where.status.in.includes(liveRow.status)
+            : true;
+      if (where.id === liveRow.id && statusMatch) {
+        liveRow = { ...liveRow, ...data };
+        releaseReadGate?.();
+        return { count: 1 };
+      }
+      releaseReadGate?.();
+      return { count: 0 };
+    });
+
+    mockPrisma.withdrawal.update.mockImplementation(async ({ where, data }) => {
+      if (where.id === liveRow.id) {
+        liveRow = { ...liveRow, ...data };
+      }
+      return { ...liveRow };
+    });
+
+    mockPrisma.ledgerTransaction.create.mockImplementation(async ({ data }) => {
+      ledgerPostings.push(data.type);
+      return { id: `ltx-${ledgerPostings.length}`, ...data, entries: [] };
+    });
+
+    const [payoutRes, rejectRes] = await Promise.allSettled([
+      racingService.beginPayout('wd-1'),
+      racingService.rejectWithdrawal('wd-1', 'admin-2', 'concurrent reject attempt')
+    ]);
+
+    const winners = [payoutRes, rejectRes].filter((r) => r.status === 'fulfilled');
+    const losers = [payoutRes, rejectRes].filter((r) => r.status === 'rejected');
+
+    // Exactly one operation may win; the loser must fail with WithdrawalStateError
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(1);
+    expect(losers[0].reason.name).toBe('WithdrawalStateError');
+
+    // CRITICAL money invariant: if provider payout was initiated, WITHDRAWAL_RELEASE must NEVER post
+    if (provider.initiatePayout.mock.calls.length > 0) {
+      expect(ledgerPostings).not.toContain('WITHDRAWAL_RELEASE');
+      expect(liveRow.status).toBe('PROCESSING');
+    }
+  });
 });
