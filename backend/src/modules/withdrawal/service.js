@@ -51,6 +51,22 @@ export class WithdrawalStateError extends Error {
   }
 }
 
+export class WithdrawalSelfReviewError extends Error {
+  constructor(message = 'Administrators cannot review, approve, reject, or pay out their own withdrawal requests') {
+    super(message);
+    this.name = 'WithdrawalSelfReviewError';
+    this.status = 403;
+  }
+}
+
+export class WithdrawalMakerCheckerError extends Error {
+  constructor(message = 'Maker-Checker violation: payout must be initiated by a different administrator than the approver') {
+    super(message);
+    this.name = 'WithdrawalMakerCheckerError';
+    this.status = 403;
+  }
+}
+
 export const WITHDRAWAL_STATUSES = Object.freeze([
   'PENDING_REVIEW',
   'APPROVED',
@@ -421,17 +437,29 @@ export class WithdrawalService {
 
   /**
    * PENDING_REVIEW -> APPROVED, conditional and idempotent.
+   * Blocks self-approval (w.userId === adminId) and throws WithdrawalStateError
+   * if the withdrawal is not in PENDING_REVIEW (or already APPROVED).
    */
   async approveWithdrawal(withdrawalId, adminId) {
     return await prisma.$transaction(async (tx) => {
+      const existing = await tx.withdrawal.findUnique({ where: { id: withdrawalId } });
+      if (!existing) throw new WithdrawalNotFoundError();
+      if (adminId && existing.userId === adminId) {
+        throw new WithdrawalSelfReviewError(
+          'Administrators cannot approve their own withdrawal requests'
+        );
+      }
       const updated = await tx.withdrawal.updateMany({
         where: { id: withdrawalId, status: 'PENDING_REVIEW' },
         data: { status: 'APPROVED', reviewedBy: adminId, reviewedAt: new Date() }
       });
-      const row = await tx.withdrawal.findUnique({ where: { id: withdrawalId } });
-      if (!row) throw new WithdrawalNotFoundError();
-      if (updated.count === 0 && row.status === 'RELEASED') {
-        throw new WithdrawalStateError('Withdrawal was already released');
+      const row = (await tx.withdrawal.findUnique({ where: { id: withdrawalId } })) || existing;
+      if (updated.count === 0 && row.status !== 'APPROVED') {
+        throw new WithdrawalStateError(
+          row.status === 'RELEASED'
+            ? 'Withdrawal was already released'
+            : `Withdrawal in ${row.status} cannot be approved`
+        );
       }
       return toPayload(row);
     });
@@ -440,11 +468,22 @@ export class WithdrawalService {
   /**
    * APPROVED (or FAILED retry) -> PROCESSING: reserve the right to initiate at
    * the provider with a conditional CAS so a racing second admin can never
-   * double-initiate a payout.
+   * double-initiate a payout. Enforces separation of duties when actorId is
+   * supplied (actorId !== userId and actorId !== reviewedBy).
    */
-  async beginPayout(withdrawalId) {
+  async beginPayout(withdrawalId, { actorId = null } = {}) {
     const withdrawal = await prisma.withdrawal.findUnique({ where: { id: withdrawalId } });
     if (!withdrawal) throw new WithdrawalNotFoundError();
+    if (actorId && withdrawal.userId === actorId) {
+      throw new WithdrawalSelfReviewError(
+        'Administrators cannot initiate payout for their own withdrawal requests'
+      );
+    }
+    if (actorId && withdrawal.reviewedBy && withdrawal.reviewedBy === actorId) {
+      throw new WithdrawalMakerCheckerError(
+        'Maker-Checker violation: payout must be initiated by a different administrator than the approver'
+      );
+    }
     if (withdrawal.status !== 'APPROVED' && withdrawal.status !== 'FAILED') {
       throw new WithdrawalStateError('Only APPROVED or FAILED withdrawals can begin a payout');
     }
@@ -501,11 +540,37 @@ export class WithdrawalService {
    * duplicated callback/admin action can never double-complete. Failure keeps
    * the funds reserved and records failureReason (admin may release or retry).
    */
-  async reportPayoutResult(withdrawalId, { success, failureReason }) {
+  async reportPayoutResult(withdrawalId, { success, failureReason, skipProviderCheck = false }) {
     return await prisma.$transaction(async (tx) => {
       const w = await tx.withdrawal.findUnique({ where: { id: withdrawalId } });
       if (!w) throw new WithdrawalNotFoundError();
       if (w.status === 'COMPLETED') return toPayload(w);
+
+      // FIN-04: When a providerRef exists on the withdrawal and the configured
+      // provider supports live status verification, verify the transfer status
+      // so an operator cannot spoof a failure on a payout that actually succeeded.
+      const provider = this.providers?.[w.gateway];
+      if (!skipProviderCheck && w.providerRef && typeof provider?.verifyPayoutStatus === 'function') {
+        const verdict = await provider.verifyPayoutStatus({
+          reference: w.reference,
+          providerRef: w.providerRef
+        });
+        if (!success && verdict?.status === 'success') {
+          throw new WithdrawalStateError(
+            'Provider confirmed this payout succeeded; cannot manually mark as failed'
+          );
+        }
+        if (success && verdict?.status === 'failed') {
+          throw new WithdrawalStateError(
+            'Provider confirmed this payout failed; cannot manually mark as succeeded'
+          );
+        }
+        if (verdict?.status === 'processing') {
+          throw new WithdrawalStateError(
+            'Provider reports payout is still processing; cannot override terminal result while transfer is in flight'
+          );
+        }
+      }
 
       // Atomic CAS: only the winning caller posts side effects, so a concurrent
       // duplicate callback can never double-create notifications or postings.
@@ -577,6 +642,11 @@ export class WithdrawalService {
       }
       const w = await tx.withdrawal.findUnique({ where: { id: withdrawalId } });
       if (!w) throw new WithdrawalNotFoundError();
+      if (adminId && w.userId === adminId) {
+        throw new WithdrawalSelfReviewError(
+          'Administrators cannot reject or release their own withdrawal requests'
+        );
+      }
       if (w.status === 'RELEASED') return toPayload(w);
       if (!RELEASABLE_STATUSES.includes(w.status)) {
         throw new WithdrawalStateError(
@@ -705,7 +775,8 @@ export class WithdrawalService {
     try {
       const updated = await this.reportPayoutResult(withdrawal.id, {
         success,
-        failureReason: success ? undefined : (data.failureReason || data.complete_message || 'Provider reported a failed payout')
+        failureReason: success ? undefined : (data.failureReason || data.complete_message || 'Provider reported a failed payout'),
+        skipProviderCheck: true
       });
       return { handled: true, withdrawal: updated };
     } catch (error) {

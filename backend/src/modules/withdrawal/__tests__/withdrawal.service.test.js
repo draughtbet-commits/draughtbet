@@ -419,4 +419,60 @@ describe('WithdrawalService — provider-gated payout transitions', () => {
       expect(liveRow.status).toBe('PROCESSING');
     }
   });
+
+  it('FIN-04: blocks self-approve and self-reject, requires distinct operator for beginPayout, verifies providerRef in reportPayoutResult, and throws on invalid approve state', async () => {
+    mockPrisma.$transaction.mockImplementation(async (cb) => cb(mockPrisma));
+
+    // 1. Self-approve blocked (withdrawal.userId === adminId)
+    mockPrisma.withdrawal.findUnique.mockResolvedValueOnce(
+      withdrawalRow({ status: 'PENDING_REVIEW', userId: 'admin-self' })
+    );
+    await expect(service.approveWithdrawal('wd-1', 'admin-self')).rejects.toThrow(
+      /cannot approve their own withdrawal/i
+    );
+
+    // 2. Self-reject blocked (withdrawal.userId === adminId)
+    mockPrisma.withdrawal.findUnique.mockResolvedValueOnce(
+      withdrawalRow({ status: 'PENDING_REVIEW', userId: 'admin-self' })
+    );
+    await expect(service.rejectWithdrawal('wd-1', 'admin-self', 'self reject')).rejects.toThrow(
+      /cannot reject or release their own withdrawal/i
+    );
+
+    // 3. approveWithdrawal throws WithdrawalStateError when row is FAILED/COMPLETED/PROCESSING (instead of returning 200)
+    mockPrisma.withdrawal.findUnique.mockResolvedValue(
+      withdrawalRow({ status: 'FAILED', userId: 'user-1' })
+    );
+    mockPrisma.withdrawal.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(service.approveWithdrawal('wd-1', 'admin-1')).rejects.toThrow(
+      /cannot be approved/i
+    );
+
+    // 4. beginPayout requires a different operator than reviewedBy
+    mockPrisma.withdrawal.findUnique.mockResolvedValueOnce(
+      withdrawalRow({ status: 'APPROVED', userId: 'user-1', reviewedBy: 'admin-approver' })
+    );
+    await expect(
+      service.beginPayout('wd-1', { actorId: 'admin-approver' })
+    ).rejects.toThrow(/different administrator than the approver/i);
+
+    // 5. reportPayoutResult verifies provider status when providerRef exists and blocks false failure spoofing
+    const verifyProvider = {
+      verifyPayoutStatus: jest.fn(async () => ({ status: 'success' }))
+    };
+    const svcWithVerify = new WithdrawalService({ providers: { PAYSTACK: verifyProvider } });
+    mockPrisma.withdrawal.findUnique.mockResolvedValueOnce(
+      withdrawalRow({ status: 'PROCESSING', providerRef: 'TRF_settled_999' })
+    );
+    await expect(
+      svcWithVerify.reportPayoutResult('wd-1', {
+        success: false,
+        failureReason: 'spoofed failure'
+      })
+    ).rejects.toThrow(/Provider confirmed this payout succeeded/i);
+    expect(verifyProvider.verifyPayoutStatus).toHaveBeenCalledWith({
+      reference: 'wit-1',
+      providerRef: 'TRF_settled_999'
+    });
+  });
 });

@@ -594,6 +594,15 @@ adminRouter.post(
       await audit(req, 'withdrawal.approve', { targetType: 'withdrawal', targetId: row.id });
       res.json({ withdrawal: row });
     } catch (error) {
+      if (error.name === 'WithdrawalSelfReviewError' || error.name === 'WithdrawalMakerCheckerError') {
+        await audit(req, 'withdrawal.approve', {
+          targetType: 'withdrawal',
+          targetId: req.params.id,
+          outcome: 'DENIED',
+          metadata: { reason: error.message }
+        }).catch(() => {});
+        return res.status(403).json({ error: error.message });
+      }
       if (error.name === 'WithdrawalNotFoundError') return res.status(404).json({ error: error.message });
       if (error.name === 'WithdrawalStateError') return res.status(409).json({ error: error.message });
       next(error);
@@ -606,10 +615,19 @@ adminRouter.post(
   requirePermission(PERMISSIONS.WITHDRAWALS_PROCESS),
   async (req, res, next) => {
     try {
-      const row = await withdrawalService.beginPayout(req.params.id);
+      const row = await withdrawalService.beginPayout(req.params.id, { actorId: req.user.id });
       await audit(req, 'withdrawal.begin-payout', { targetType: 'withdrawal', targetId: row.id });
       res.json({ withdrawal: row });
     } catch (error) {
+      if (error.name === 'WithdrawalSelfReviewError' || error.name === 'WithdrawalMakerCheckerError') {
+        await audit(req, 'withdrawal.begin-payout', {
+          targetType: 'withdrawal',
+          targetId: req.params.id,
+          outcome: 'DENIED',
+          metadata: { reason: error.message }
+        }).catch(() => {});
+        return res.status(403).json({ error: error.message });
+      }
       if (error.name === 'WithdrawalNotFoundError') return res.status(404).json({ error: error.message });
       if (error.name === 'WithdrawalStateError') return res.status(409).json({ error: error.message });
       if (error.name === 'BankAccountRequiredError' || error.name === 'PaymentGatewayError') {
@@ -657,6 +675,15 @@ adminRouter.post(
       });
       res.json({ withdrawal: row });
     } catch (error) {
+      if (error.name === 'WithdrawalSelfReviewError' || error.name === 'WithdrawalMakerCheckerError') {
+        await audit(req, 'withdrawal.reject', {
+          targetType: 'withdrawal',
+          targetId: req.params.id,
+          outcome: 'DENIED',
+          metadata: { reason: error.message }
+        }).catch(() => {});
+        return res.status(403).json({ error: error.message });
+      }
       if (error.name === 'WithdrawalNotFoundError') return res.status(404).json({ error: error.message });
       if (error.name === 'WithdrawalStateError') return res.status(409).json({ error: error.message });
       next(error);
