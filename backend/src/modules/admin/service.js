@@ -5,6 +5,7 @@ import {
   getUserLedgerProjections
 } from '../../services/ledgerService.js';
 import { enqueueWalletUpdated } from '../../services/outboxService.js';
+import { lockWalletForUpdate } from '../../services/matchService.js';
 import { PERMISSIONS, roleHasPermission } from '../rbac/permissions.js';
 import { serializeBankAccountForAdmin } from '../../utils/bankMask.js';
 
@@ -1223,6 +1224,13 @@ export class AdminService {
     currency = 'NGN'
   }) {
     return prisma.$transaction(async (tx) => {
+      await tx.wallet.upsert({
+        where: { userId },
+        create: { userId, currency },
+        update: { currency }
+      });
+      const lockedWallet = await lockWalletForUpdate(tx, userId);
+
       const { transaction } = await postAdjustment(tx, {
         userId,
         amountMinorUnits,
@@ -1233,12 +1241,7 @@ export class AdminService {
         currency
       });
 
-      await tx.wallet.upsert({
-        where: { userId },
-        create: { userId, currency },
-        update: { currency }
-      });
-      const wallet = await tx.wallet.findUnique({ where: { userId } });
+      const wallet = (await tx.wallet.findUnique({ where: { userId } })) || lockedWallet;
       await enqueueWalletUpdated(tx, {
         userId,
         walletId: wallet.id,
