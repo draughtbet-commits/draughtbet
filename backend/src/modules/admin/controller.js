@@ -439,12 +439,42 @@ const REVOCATION_MESSAGES = {
 async function setStatus(req, res, next, banned) {
   try {
     const targetId = req.params.userId;
+    if (targetId === req.user.id) {
+      await audit(req, banned ? 'user.ban.self_blocked' : 'user.unban.self_blocked', {
+        outcome: 'DENIED',
+        targetType: 'user',
+        targetId
+      });
+      return res.status(403).json({
+        error: 'Administrators cannot ban or unban their own account'
+      });
+    }
+
     const target = await prisma.user.findUnique({
       where: { id: targetId },
-      select: { id: true, isBanned: true }
+      select: { id: true, isBanned: true, isAdmin: true }
     });
     if (!target) {
       return res.status(404).json({ error: 'User not found' });
+    }
+
+    const callerIsSuperAdmin = (req.adminRoles || []).includes('SUPER_ADMIN');
+    if (!callerIsSuperAdmin) {
+      const targetRoles = (await getUserRoles(targetId)) || [];
+      if (target.isAdmin || targetRoles.length > 0) {
+        await audit(req, banned ? 'user.ban.admin_target_blocked' : 'user.unban.admin_target_blocked', {
+          outcome: 'DENIED',
+          targetType: 'user',
+          targetId,
+          metadata: {
+            callerRoles: req.adminRoles || [],
+            targetRoles: targetRoles.map((a) => a.role?.name || a.name).filter(Boolean)
+          }
+        });
+        return res.status(403).json({
+          error: 'Only SUPER_ADMIN may ban or unban an administrator account'
+        });
+      }
     }
 
     const user = await AuthService.setAccountStatus(targetId, banned);

@@ -1047,3 +1047,70 @@ describe('admin support cases (Module D)', () => {
     expect(detailRes.body.supportCase.relatedWithdrawal).toBeNull();
   });
 });
+
+describe('AUTHZ-01: ban/unban privilege escalation & self-ban guards', () => {
+  it('blocks an administrator from banning or unbanning their own account (403)', async () => {
+    const token = await asRole('SUPER_ADMIN');
+
+    const res = await request(app)
+      .patch('/api/v1/admin/users/caller/ban')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toMatch(/cannot ban or unban their own account/i);
+    expect(auditModule.recordAdminAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'user.ban.self_blocked',
+        outcome: 'DENIED',
+        targetId: 'caller'
+      })
+    );
+  });
+
+  it('blocks SUPPORT from banning a SUPER_ADMIN or any other admin account (403)', async () => {
+    const token = await asRole('SUPPORT');
+    mockPrisma.user.findUnique
+      .mockResolvedValueOnce(adminUser)
+      .mockResolvedValueOnce({ id: 'super-admin-1', isBanned: false, isAdmin: true });
+    mockPrisma.adminRoleAssignment.findMany
+      .mockResolvedValueOnce([{ role: { name: 'SUPPORT' } }])
+      .mockResolvedValueOnce([{ role: { name: 'SUPER_ADMIN' } }]);
+
+    const res = await request(app)
+      .patch('/api/v1/admin/users/super-admin-1/ban')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toMatch(/Only SUPER_ADMIN may ban or unban an administrator account/i);
+    expect(auditModule.recordAdminAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'user.ban.admin_target_blocked',
+        outcome: 'DENIED',
+        targetId: 'super-admin-1'
+      })
+    );
+  });
+
+  it('allows SUPPORT to ban a regular non-admin player (200)', async () => {
+    const token = await asRole('SUPPORT');
+    mockPrisma.user.findUnique
+      .mockResolvedValueOnce(adminUser)
+      .mockResolvedValueOnce({ id: 'player-1', isBanned: false, isAdmin: false });
+    mockPrisma.adminRoleAssignment.findMany
+      .mockResolvedValueOnce([{ role: { name: 'SUPPORT' } }])
+      .mockResolvedValueOnce([]);
+    const spy = jest.spyOn(AuthService, 'setAccountStatus').mockResolvedValueOnce({
+      id: 'player-1',
+      email: 'p1@example.com',
+      isBanned: true
+    });
+
+    const res = await request(app)
+      .patch('/api/v1/admin/users/player-1/ban')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.user.isBanned).toBe(true);
+    spy.mockRestore();
+  });
+});
