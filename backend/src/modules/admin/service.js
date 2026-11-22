@@ -70,6 +70,38 @@ const parseConfigBigInt = (raw, fallback) => {
 
 const pendingAdjustmentProposals = new Map();
 
+const canViewUnmaskedPii = (adminRoles) => {
+  if (!Array.isArray(adminRoles) || adminRoles.length === 0) return true;
+  return adminRoles.some(
+    (role) =>
+      roleHasPermission(role, PERMISSIONS.USERS_MANAGE) ||
+      roleHasPermission(role, PERMISSIONS.VERIFICATION_REVIEW) ||
+      roleHasPermission(role, PERMISSIONS.WITHDRAWALS_PROCESS)
+  );
+};
+
+const maskEmail = (email) => {
+  if (typeof email !== 'string' || !email.includes('@')) return email;
+  const [local, domain] = email.split('@');
+  if (local.length <= 2) return `${local[0] || '*'}***@${domain}`;
+  return `${local[0]}***${local[local.length - 1]}@${domain}`;
+};
+
+const maskPhone = (phone) => {
+  if (typeof phone !== 'string' || phone.length < 6) return phone;
+  return `${phone.slice(0, 4)}****${phone.slice(-4)}`;
+};
+
+const maskUserPii = (userRow, allowUnmasked) => {
+  if (!userRow || allowUnmasked) return userRow;
+  return {
+    ...userRow,
+    ...(userRow.email ? { email: maskEmail(userRow.email) } : {}),
+    ...(userRow.phone ? { phone: maskPhone(userRow.phone) } : {}),
+    ...(userRow.address ? { address: '[REDACTED]' } : {})
+  };
+};
+
 const serializeSaferPlayProfile = (profile) => {
   if (!profile) return null;
   const depositLimit = profile.depositLimitMinorUnits?.toString() ?? null;
@@ -251,6 +283,7 @@ export class AdminService {
     dateTo,
     sortBy = 'createdAt',
     order = 'desc',
+    adminRoles = [],
     dbp = prisma
   } = {}) {
     const skip = (page - 1) * limit;
@@ -316,8 +349,10 @@ export class AdminService {
       dbp.user.count({ where })
     ]);
 
+    const allowUnmasked = canViewUnmaskedPii(adminRoles);
+
     return {
-      users,
+      users: users.map((u) => maskUserPii(u, allowUnmasked)),
       total,
       page,
       totalPages: Math.max(1, Math.ceil(total / limit))
@@ -476,9 +511,12 @@ export class AdminService {
       };
     }
 
+    const allowUnmasked = canViewUnmaskedPii(adminRoles);
+    const sanitizedUser = maskUserPii(user, allowUnmasked);
+
     return {
       user: {
-        ...user,
+        ...sanitizedUser,
         saferPlayProfile: serializeSaferPlayProfile(user.saferPlayProfile),
         matches: recentMatches.map((m) => ({
           ...m,

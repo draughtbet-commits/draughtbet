@@ -565,7 +565,8 @@ adminRouter.get('/users', requireAnyAdminRole, async (req, res, next) => {
       dateFrom: typeof dateFrom === 'string' ? dateFrom : undefined,
       dateTo: typeof dateTo === 'string' ? dateTo : undefined,
       sortBy: typeof sortBy === 'string' ? sortBy : undefined,
-      order: typeof order === 'string' ? order : undefined
+      order: typeof order === 'string' ? order : undefined,
+      adminRoles: req.adminRoles
     });
     res.json(data);
   } catch (error) {
@@ -752,16 +753,22 @@ adminRouter.get(
   requirePermission(PERMISSIONS.ROLES_ADMIN),
   async (_req, res, next) => {
     try {
-      const assignments = await prisma.adminRoleAssignment.groupBy({
-        by: ['roleId'],
-        _count: { _all: true }
-      });
+      const [assignments, roleRows] = await Promise.all([
+        prisma.adminRoleAssignment.groupBy({
+          by: ['roleId'],
+          _count: { _all: true }
+        }),
+        typeof prisma.adminRole?.findMany === 'function'
+          ? prisma.adminRole.findMany({ select: { id: true, name: true } })
+          : Promise.resolve([])
+      ]);
+      const roleIdByName = Object.fromEntries((roleRows || []).map((r) => [r.name, r.id]));
       const counts = Object.fromEntries(assignments.map((a) => [a.roleId, a._count._all]));
       const roles = ADMIN_ROLES.map((name) => ({
         name,
         description: ROLE_DESCRIPTIONS[name],
         permissions: Object.values(PERMISSIONS).filter((p) => roleHasPermission(name, p)),
-        assignedCount: counts[name] ?? 0
+        assignedCount: counts[roleIdByName[name]] ?? counts[name] ?? 0
       }));
       res.json({ roles });
     } catch (error) {

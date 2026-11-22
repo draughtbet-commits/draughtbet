@@ -160,8 +160,13 @@ configRouter.get(
   requirePermission(PERMISSIONS.CONFIG_READ),
   async (req, res, next) => {
     try {
-      const page = req.query.page ? Number.parseInt(req.query.page, 10) : 1;
-      const limit = req.query.limit ? Number.parseInt(req.query.limit, 10) : 20;
+      const rawPage = req.query.page ? Number.parseInt(req.query.page, 10) : 1;
+      const rawLimit = req.query.limit ? Number.parseInt(req.query.limit, 10) : 20;
+      if (!Number.isInteger(rawPage) || rawPage < 1 || !Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
+        return res.status(400).json({ error: 'Invalid pagination params' });
+      }
+      const page = rawPage;
+      const limit = rawLimit;
       const status = req.query.status || null;
 
       const history = await ConfigService.getVersionHistory({ page, limit, status });

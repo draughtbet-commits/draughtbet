@@ -53,6 +53,23 @@ simulationRouter.post('/start', requireSimulationDevGate, async (req, res, next)
       : null;
 
     const { runId, userCount, concurrency, durationMs, actionIntervalMs, scenarios, baseOrigin, simPassword } = req.body ?? {};
+    if (baseOrigin !== undefined && baseOrigin !== null && baseOrigin !== '') {
+      let parsedOrigin;
+      try {
+        parsedOrigin = new URL(String(baseOrigin));
+      } catch {
+        return res.status(400).json({ error: 'baseOrigin must be a valid loopback URL' });
+      }
+      const isLoopbackHost =
+        parsedOrigin.hostname === 'localhost' || parsedOrigin.hostname === '127.0.0.1';
+      const isHttpProto =
+        parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:';
+      if (!isLoopbackHost || !isHttpProto) {
+        return res.status(400).json({
+          error: 'baseOrigin is restricted to loopback hosts (localhost or 127.0.0.1)'
+        });
+      }
+    }
     const status = await sharedSimulationRunner.start({
       runId,
       userCount,

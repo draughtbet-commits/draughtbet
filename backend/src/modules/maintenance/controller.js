@@ -65,8 +65,13 @@ maintenanceRouter.get(
   requirePermission(PERMISSIONS.MAINTENANCE_READ),
   async (req, res, next) => {
     try {
-      const page = req.query.page ? Number.parseInt(req.query.page, 10) : 1;
-      const limit = req.query.limit ? Number.parseInt(req.query.limit, 10) : 20;
+      const rawPage = req.query.page ? Number.parseInt(req.query.page, 10) : 1;
+      const rawLimit = req.query.limit ? Number.parseInt(req.query.limit, 10) : 20;
+      if (!Number.isInteger(rawPage) || rawPage < 1 || !Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
+        return res.status(400).json({ error: 'Invalid pagination params' });
+      }
+      const page = rawPage;
+      const limit = rawLimit;
 
       const history = await MaintenanceService.getMaintenanceHistory({ page, limit });
       res.status(200).json(history);

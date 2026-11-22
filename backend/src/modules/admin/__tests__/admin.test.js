@@ -1149,3 +1149,50 @@ describe('AUTHZ-03: self-review guards on dispute adjudication and safer-play li
     expect(endSelfExclRes.status).toBe(403);
   });
 });
+
+describe('CMP-04 & INJ-02: PII masking for read-only/game-ops roles and bounded pagination', () => {
+  it('masks player email, phone, and address when queried by GAME_OPERATIONS or READ_ONLY_AUDITOR', async () => {
+    mockPrisma.user.findUnique.mockImplementation(async ({ where }) => {
+      if (where.id === 'caller') return adminUser;
+      if (where.id === 'target-pii') {
+        return {
+          id: 'target-pii',
+          email: 'targetplayer@example.com',
+          username: 'targetPlayer',
+          phone: '+2348011112222',
+          address: '42 Broad Street, Lagos',
+          kycStatus: 'VERIFIED',
+          isBanned: false,
+          isAdmin: false,
+          createdAt: new Date(),
+          saferPlayProfile: null,
+          saferPlayEvents: [],
+          verificationCases: [],
+          sessions: [],
+          devices: []
+        };
+      }
+      return null;
+    });
+
+    const token = await asRole('GAME_OPERATIONS');
+    const res = await request(app)
+      .get('/api/v1/admin/users/target-pii')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.user.email).toBe('t***r@example.com');
+    expect(res.body.user.phone).toBe('+234****2222');
+    expect(res.body.user.address).toBe('[REDACTED]');
+  });
+
+  it('rejects unbounded limit (>100) on /api/v1/admin/config/versions (400)', async () => {
+    const token = await asRole('SUPER_ADMIN');
+    const res = await request(app)
+      .get('/api/v1/admin/config/versions?page=1&limit=100000')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Invalid pagination params');
+  });
+});
