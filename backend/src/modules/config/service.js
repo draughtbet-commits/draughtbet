@@ -6,10 +6,47 @@ import { canonicalizeJson, generateChecksum, verifyChecksum } from './canonicalJ
 import {
   PlatformConfigPayloadSchema,
   DEFAULT_CONFIG_PAYLOAD,
+  CONFIG_DOMAINS,
   detectModifiedDomains,
   isRestrictedDomains,
   isRestrictedChange
 } from './schema.js';
+
+const assertDomainPermissions = (roles, modifiedDomains = []) => {
+  if (!Array.isArray(roles) || roles.length === 0 || roles.includes('SUPER_ADMIN')) {
+    return;
+  }
+  const domains = Array.isArray(modifiedDomains) ? modifiedDomains : [];
+  const unauthorized = [];
+  for (const domain of domains) {
+    switch (domain) {
+      case CONFIG_DOMAINS.FINANCIAL:
+      case CONFIG_DOMAINS.TIERS:
+        if (!roles.includes('FINANCE')) unauthorized.push(domain);
+        break;
+      case CONFIG_DOMAINS.GAME:
+      case CONFIG_DOMAINS.MATCHMAKING:
+        if (!roles.includes('GAME_OPERATIONS')) unauthorized.push(domain);
+        break;
+      case CONFIG_DOMAINS.SAFER_PLAY:
+      case CONFIG_DOMAINS.KYC:
+        if (!roles.includes('RISK_COMPLIANCE')) unauthorized.push(domain);
+        break;
+      case CONFIG_DOMAINS.PLATFORM:
+        if (!roles.some((r) => ['FINANCE', 'GAME_OPERATIONS', 'RISK_COMPLIANCE'].includes(r))) {
+          unauthorized.push(domain);
+        }
+        break;
+      default:
+        unauthorized.push(domain);
+    }
+  }
+  if (unauthorized.length > 0) {
+    throw new MakerCheckerViolationError(
+      `Insufficient permission for configuration domain(s): ${unauthorized.join(', ')}`
+    );
+  }
+};
 
 export class ConfigValidationError extends Error {
   constructor(message, issues = []) {
@@ -637,6 +674,7 @@ export class ConfigService {
   static async updateDraft({
     draftId,
     authorId,
+    adminRoles = null,
     payload = null,
     changeReason = null,
     effectiveFrom = undefined,
@@ -659,6 +697,8 @@ export class ConfigService {
             `Version ${draft.version} is in status ${draft.status} and cannot be modified. Only DRAFT versions can be edited.`
           );
         }
+
+        assertDomainPermissions(adminRoles, draft.modifiedDomains);
 
         let updatedPayload = draft.payload;
         if (payload) {
@@ -737,7 +777,7 @@ export class ConfigService {
   /**
    * Discards an unsubmitted configuration draft atomically inside a transaction.
    */
-  static async deleteDraft({ draftId, actorId, auditTelemetry = {}, dbp = prisma }) {
+  static async deleteDraft({ draftId, actorId, adminRoles = null, auditTelemetry = {}, dbp = prisma }) {
     try {
       return await this.runInTransaction(dbp, async (tx) => {
         await this.lockConfigVersionRow(tx, draftId);
@@ -754,6 +794,8 @@ export class ConfigService {
             `Version ${draft.version} has status ${draft.status}. Only DRAFT versions can be discarded.`
           );
         }
+
+        assertDomainPermissions(adminRoles, draft.modifiedDomains);
 
         await tx.platformConfigVersion.delete({
           where: { id: draftId, status: 'DRAFT' }
@@ -785,7 +827,7 @@ export class ConfigService {
    * atomically inside a transaction with row locking and checksum verification.
    * Transitions status from DRAFT -> PENDING_APPROVAL. Immutability takes effect immediately.
    */
-  static async submitDraft({ draftId, authorId, auditTelemetry = {}, dbp = prisma }) {
+  static async submitDraft({ draftId, authorId, adminRoles = null, auditTelemetry = {}, dbp = prisma }) {
     try {
       const submitted = await this.runInTransaction(dbp, async (tx) => {
         await this.lockConfigVersionRow(tx, draftId);
@@ -802,6 +844,8 @@ export class ConfigService {
             `Version ${draft.version} is in status ${draft.status}. Only DRAFT configurations can be submitted for approval.`
           );
         }
+
+        assertDomainPermissions(adminRoles, draft.modifiedDomains);
 
         // Re-validate payload integrity inside the locked transaction
         const parseResult = PlatformConfigPayloadSchema.safeParse(draft.payload);
@@ -861,6 +905,7 @@ export class ConfigService {
   static async approveVersion({
     versionId,
     reviewerId,
+    adminRoles = null,
     reviewNote = null,
     clientChecksum = null,
     auditTelemetry = {},
@@ -887,6 +932,8 @@ export class ConfigService {
             `Configuration version ${version.version} is in status ${version.status}. Only PENDING_APPROVAL versions can be approved.`
           );
         }
+
+        assertDomainPermissions(adminRoles, version.modifiedDomains);
 
         // Strict Maker-Checker Rule: Author cannot review or approve their own proposal
         if (version.authorId === reviewerId) {
@@ -975,6 +1022,7 @@ export class ConfigService {
   static async rejectVersion({
     versionId,
     reviewerId,
+    adminRoles = null,
     reason,
     auditTelemetry = {},
     dbp = prisma
@@ -1004,6 +1052,8 @@ export class ConfigService {
             `Configuration version ${version.version} is in status ${version.status}. Only PENDING_APPROVAL versions can be rejected.`
           );
         }
+
+        assertDomainPermissions(adminRoles, version.modifiedDomains);
 
         if (version.authorId === reviewerId) {
           throw new MakerCheckerViolationError(

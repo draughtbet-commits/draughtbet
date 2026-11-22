@@ -271,20 +271,6 @@ configRouter.patch(
   requireProposePermission,
   async (req, res, next) => {
     try {
-      const existingDraft = await prisma.platformConfigVersion.findUnique({
-        where: { id: req.params.id },
-        select: { id: true, authorId: true, modifiedDomains: true }
-      });
-      if (existingDraft && Array.isArray(existingDraft.modifiedDomains) && existingDraft.modifiedDomains.length > 0) {
-        const existingCheck = checkDomainPermissions(req.adminRoles, existingDraft.modifiedDomains);
-        if (!existingCheck.allowed) {
-          return res.status(403).json({
-            error: `Insufficient permission to modify draft for domain(s): ${existingCheck.unauthorizedDomains.join(', ')}`,
-            unauthorizedDomains: existingCheck.unauthorizedDomains
-          });
-        }
-      }
-
       const { payload, changeReason, effectiveFrom } = req.body || {};
 
       if (payload) {
@@ -306,6 +292,7 @@ configRouter.patch(
       const draft = await ConfigService.updateDraft({
         draftId: req.params.id,
         authorId: req.user.id,
+        adminRoles: req.adminRoles,
         payload,
         changeReason,
         effectiveFrom,
@@ -328,31 +315,10 @@ configRouter.delete(
   requireProposePermission,
   async (req, res, next) => {
     try {
-      const existingDraft = await prisma.platformConfigVersion.findUnique({
-        where: { id: req.params.id },
-        select: { id: true, authorId: true, modifiedDomains: true }
-      });
-      if (existingDraft) {
-        const { allowed, unauthorizedDomains } = checkDomainPermissions(
-          req.adminRoles,
-          existingDraft.modifiedDomains || []
-        );
-        if (!allowed) {
-          return res.status(403).json({
-            error: `Insufficient permission to delete draft for domain(s): ${unauthorizedDomains.join(', ')}`,
-            unauthorizedDomains
-          });
-        }
-        if (existingDraft.authorId && existingDraft.authorId !== req.user.id && !(req.adminRoles || []).includes('SUPER_ADMIN')) {
-          return res.status(403).json({
-            error: 'Only the draft author or SUPER_ADMIN may delete a configuration draft'
-          });
-        }
-      }
-
       const result = await ConfigService.deleteDraft({
         draftId: req.params.id,
         actorId: req.user.id,
+        adminRoles: req.adminRoles,
         auditTelemetry: getAuditTelemetry(req)
       });
 
@@ -373,26 +339,10 @@ configRouter.post(
   requireProposePermission,
   async (req, res, next) => {
     try {
-      const existingDraft = await prisma.platformConfigVersion.findUnique({
-        where: { id: req.params.id },
-        select: { id: true, modifiedDomains: true }
-      });
-      if (existingDraft) {
-        const { allowed, unauthorizedDomains } = checkDomainPermissions(
-          req.adminRoles,
-          existingDraft.modifiedDomains || []
-        );
-        if (!allowed) {
-          return res.status(403).json({
-            error: `Insufficient permission to submit draft for domain(s): ${unauthorizedDomains.join(', ')}`,
-            unauthorizedDomains
-          });
-        }
-      }
-
       const submitted = await ConfigService.submitDraft({
         draftId: req.params.id,
         authorId: req.user.id,
+        adminRoles: req.adminRoles,
         auditTelemetry: getAuditTelemetry(req)
       });
 
@@ -412,27 +362,11 @@ configRouter.post(
   requirePermission(PERMISSIONS.CONFIG_APPROVE),
   async (req, res, next) => {
     try {
-      const existingVersion = await prisma.platformConfigVersion.findUnique({
-        where: { id: req.params.id },
-        select: { id: true, modifiedDomains: true }
-      });
-      if (existingVersion) {
-        const { allowed, unauthorizedDomains } = checkDomainPermissions(
-          req.adminRoles,
-          existingVersion.modifiedDomains || []
-        );
-        if (!allowed) {
-          return res.status(403).json({
-            error: `Insufficient permission to approve changes for domain(s): ${unauthorizedDomains.join(', ')}`,
-            unauthorizedDomains
-          });
-        }
-      }
-
       const { reviewNote, checksum } = req.body || {};
       const result = await ConfigService.approveVersion({
         versionId: req.params.id,
         reviewerId: req.user.id,
+        adminRoles: req.adminRoles,
         reviewNote,
         clientChecksum: checksum,
         auditTelemetry: getAuditTelemetry(req)
@@ -457,27 +391,11 @@ configRouter.post(
   requirePermission(PERMISSIONS.CONFIG_APPROVE),
   async (req, res, next) => {
     try {
-      const existingVersion = await prisma.platformConfigVersion.findUnique({
-        where: { id: req.params.id },
-        select: { id: true, modifiedDomains: true }
-      });
-      if (existingVersion) {
-        const { allowed, unauthorizedDomains } = checkDomainPermissions(
-          req.adminRoles,
-          existingVersion.modifiedDomains || []
-        );
-        if (!allowed) {
-          return res.status(403).json({
-            error: `Insufficient permission to reject changes for domain(s): ${unauthorizedDomains.join(', ')}`,
-            unauthorizedDomains
-          });
-        }
-      }
-
       const { reason } = req.body || {};
       const result = await ConfigService.rejectVersion({
         versionId: req.params.id,
         reviewerId: req.user.id,
+        adminRoles: req.adminRoles,
         reason,
         auditTelemetry: getAuditTelemetry(req)
       });

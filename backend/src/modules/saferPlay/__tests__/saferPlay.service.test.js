@@ -199,7 +199,7 @@ describe('saferPlay service', () => {
     expect(mockPrisma.depositIntent.aggregate).toHaveBeenCalledWith({
       where: {
         userId: 'u1',
-        status: 'COMPLETED',
+        status: { in: ['COMPLETED', 'PENDING'] },
         createdAt: { gte: new Date('2025-12-31T12:00:00Z') }
       },
       _sum: { amountMinorUnits: true }
