@@ -23,11 +23,19 @@ import {
   requirePermission,
   requireAnyAdminRole,
   requireAdminMfa,
+  hasPermission,
   assignRole,
   revokeRole,
   getUserRoles
 } from '../rbac/service.js';
 import { recordAdminAction } from '../audit/service.js';
+import { NotificationService } from '../notification/service.js';
+import {
+  resolveOpenAccountCases,
+  assignSupportCase,
+  transitionSupportCase
+} from '../support/service.js';
+import { requireIdempotencyKey } from '../../middleware/idempotency.js';
 import {
   AdminMfaService,
   AdminMfaCodeError,
@@ -54,6 +62,7 @@ import {
   requestAdditionalKycInfo,
   approveVerificationCase,
   rejectVerificationCase,
+  listCaseDocuments,
   VerificationCaseNotFoundError,
   VerificationCaseNotReviewableError,
   KYC_STATUSES
@@ -67,6 +76,7 @@ import {
 import { AdminService, UserNotFoundError, ResourceNotFoundError } from './service.js';
 import { InsufficientFundsError, InvalidAmountError } from '../../services/ledgerService.js';
 import { simulationRouter } from '../../simulation/simulationController.js';
+import { updatePlatformConfig, settingsPayload } from '../../services/configVersionsService.js';
 import redis from '../../utils/redis.js';
 
 export const adminRouter = express.Router();
@@ -425,6 +435,7 @@ adminRouter.use('/mfa', mfaBootstrap);
 // Enforce Admin MFA gate across ALL protected operational, financial,
 // compliance, governance, audit, and RBAC sub-routers and endpoints below.
 adminRouter.use(requireAdminMfa);
+adminRouter.use(requireIdempotencyKey({ scope: 'admin', optional: true }));
 
 adminRouter.use('/audit', auditRouter);
 adminRouter.use('/config', configRouter);
@@ -434,6 +445,23 @@ adminRouter.use('/notification-templates', notificationTemplateRouter);
 adminRouter.use('/templates', notificationTemplateRouter);
 adminRouter.use('/maintenance', maintenanceRouter);
 adminRouter.use('/simulation', simulationRouter);
+
+adminRouter.post('/platform/settings', requirePermission(PERMISSIONS.ROLES_ADMIN), async (req, res, next) => {
+  try {
+    const updates = req.body ?? {};
+    const updated = await updatePlatformConfig({ userId: req.user.id, updates });
+    await audit(req, 'admin.platform.settings', {
+      targetType: 'platform',
+      metadata: { fields: Object.keys(updates) }
+    });
+    res.json(settingsPayload(updated));
+  } catch (error) {
+    if (error?.message === 'No supported settings supplied') {
+      return res.status(400).json({ error: error.message });
+    }
+    next(error);
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Dashboard Summary — aggregated operational and financial statistics
@@ -501,6 +529,48 @@ async function setStatus(req, res, next, banned) {
 
     const user = await AuthService.setAccountStatus(targetId, banned);
 
+    const auditRow = await audit(req, banned ? 'user.ban' : 'user.unban', {
+      targetType: 'user',
+      targetId,
+      metadata: { action: banned ? 'ban' : 'unban' }
+    });
+
+    if (target.isBanned !== banned) {
+      const type = banned ? 'ACCOUNT_SUSPENDED' : 'ACCOUNT_REINSTATED';
+      try {
+        await NotificationService.create(
+          targetId,
+          type,
+          banned ? 'Account suspended' : 'Account reinstated',
+          banned
+            ? 'Your account is restricted. Deposits, withdrawals and play are paused while we review it. You can still sign in and open a support case to appeal.'
+            : 'Your account is active again. Deposits, withdrawals and play are available to you once more.',
+          banned ? '/profile/settings/account-restricted' : '/profile',
+          null,
+          `notify:${targetId}:${type}:${auditRow?.id ?? req.id}`
+        );
+      } catch (err) {
+        logger.warn({ err, targetId, type }, 'Account status notification failed (non-blocking)');
+      }
+
+      if (!banned) {
+        try {
+          await resolveOpenAccountCases(targetId, { note: 'Account reinstated' });
+        } catch (err) {
+          logger.error({ err, targetId }, 'Failed to resolve account appeals on reinstatement');
+        }
+      }
+
+      try {
+        getIO().to(`user:${targetId}`).emit('account_status', {
+          isBanned: banned,
+          type
+        });
+      } catch (_) {
+        // Socket layer not running; the next status poll still converges.
+      }
+    }
+
     // Disconnect any live sockets so a banned session stops emitting and
     // stops receiving the account's events. Socket.IO may not be
     // initialized in HTTP-only/test environments; that must not fail the ban.
@@ -511,12 +581,6 @@ async function setStatus(req, res, next, banned) {
         // Socket layer not running; the DB flag + refresh revocation still hold.
       }
     }
-
-    await audit(req, banned ? 'user.ban' : 'user.unban', {
-      targetType: 'user',
-      targetId,
-      metadata: { action: banned ? 'ban' : 'unban' }
-    });
 
     res.json({ user, message: REVOCATION_MESSAGES[banned ? 'ban' : 'unban'] });
   } catch (err) {
@@ -550,7 +614,9 @@ adminRouter.get('/users', requireAnyAdminRole, async (req, res, next) => {
       return res.status(400).json({ error: 'Invalid pagination params' });
     }
     const { page, limit } = parsed.data;
-    const { search, isBanned, kycStatus, dateFrom, dateTo, sortBy, order } = req.query;
+    const { search, q, isBanned, kycStatus, dateFrom, dateTo, sortBy, order } = req.query;
+    const searchTerm =
+      typeof search === 'string' ? search : typeof q === 'string' ? q : undefined;
 
     let parsedIsBanned = undefined;
     if (isBanned === 'true') parsedIsBanned = true;
@@ -559,7 +625,7 @@ adminRouter.get('/users', requireAnyAdminRole, async (req, res, next) => {
     const data = await AdminService.listUsers({
       page,
       limit,
-      search: typeof search === 'string' ? search : undefined,
+      search: searchTerm,
       isBanned: parsedIsBanned,
       kycStatus: typeof kycStatus === 'string' ? kycStatus : undefined,
       dateFrom: typeof dateFrom === 'string' ? dateFrom : undefined,
@@ -1015,6 +1081,89 @@ adminRouter.post(
   }
 );
 
+// Contract §9 aliases: GET /admin/kyc/cases, POST /admin/kyc/cases/:id/decision, GET /admin/kyc/cases/:id/documents
+adminRouter.get(
+  '/kyc/cases',
+  requirePermission(PERMISSIONS.VERIFICATION_REVIEW),
+  async (req, res, next) => {
+    try {
+      const parsed = parsePagination(req.query);
+      if (!parsed.ok) return res.status(400).json({ error: 'Invalid pagination params' });
+      const { page, limit } = parsed.data;
+      const { status } = req.query;
+      const filtered = typeof status === 'string' && KYC_STATUSES.includes(status) ? status : null;
+      const data = await listVerificationCases({ page, limit, status: filtered });
+      res.json(data);
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+adminRouter.post(
+  '/kyc/cases/:id/decision',
+  requirePermission(PERMISSIONS.VERIFICATION_REVIEW),
+  requireIdempotencyKey({ scope: 'admin' }),
+  async (req, res, next) => {
+    try {
+      const { decision, note, reason } = req.body ?? {};
+      if (!['APPROVE', 'REJECT'].includes(decision)) {
+        return res.status(400).json({ error: 'decision must be APPROVE or REJECT' });
+      }
+      if (decision === 'APPROVE') {
+        const { case: verificationCase, replayed } = await approveVerificationCase(req.params.id, {
+          adminId: req.user.id,
+          note: typeof note === 'string' ? note : null
+        });
+        await audit(req, 'verification.approve', {
+          targetType: 'verification-case',
+          targetId: verificationCase.id,
+          metadata: { replayed, verifiedById: req.user.id }
+        });
+        return res.json({ verificationCase, replayed });
+      }
+      const rejectionReason = typeof reason === 'string' ? reason : 'Rejected by operator';
+      const { case: verificationCase, replayed } = await rejectVerificationCase(req.params.id, {
+        adminId: req.user.id,
+        reason: rejectionReason
+      });
+      await audit(req, 'verification.reject', {
+        targetType: 'verification-case',
+        targetId: verificationCase.id,
+        metadata: { replayed, reason: rejectionReason }
+      });
+      res.json({ verificationCase, replayed });
+    } catch (error) {
+      if (error.name === 'VerificationSelfReviewError' || error.name === 'VerificationAuthorizationError') {
+        await audit(req, 'verification.decision', {
+          targetType: 'verification-case',
+          targetId: req.params.id,
+          outcome: 'DENIED',
+          metadata: { reason: error.name }
+        }).catch(() => {});
+        return res.status(403).json({ error: error.message });
+      }
+      if (error.name === 'VerificationCaseNotFoundError') return res.status(404).json({ error: error.message });
+      if (error.name === 'VerificationCaseNotReviewableError') return res.status(409).json({ error: error.message });
+      next(error);
+    }
+  }
+);
+
+adminRouter.get(
+  '/kyc/cases/:id/documents',
+  requirePermission(PERMISSIONS.VERIFICATION_REVIEW),
+  async (req, res, next) => {
+    try {
+      const { case: evidence, documents } = await listCaseDocuments(req.params.id);
+      res.json({ case: evidence, documents });
+    } catch (error) {
+      if (error.name === 'VerificationCaseNotFoundError') return res.status(404).json({ error: error.message });
+      next(error);
+    }
+  }
+);
+
 // ---------------------------------------------------------------------------
 // Disputes (SUPPORT / SUPER_ADMIN)
 // ---------------------------------------------------------------------------
@@ -1133,66 +1282,287 @@ adminRouter.post(
   }
 );
 
-adminRouter.post(
-  '/disputes/:id/decide',
-  requirePermission(PERMISSIONS.DISPUTES_MANAGE),
-  async (req, res, next) => {
-    try {
-      const { status, resolution } = req.body ?? {};
-      if (!['RESOLVED', 'DISMISSED'].includes(status)) {
-        return res.status(400).json({ error: 'status must be RESOLVED or DISMISSED' });
-      }
-      if (typeof resolution !== 'string' || resolution.trim() === '') {
-        return res.status(400).json({ error: 'resolution is required' });
-      }
-      const existing = await prisma.disputeCase.findUnique({
-        where: { id: req.params.id },
-        include: {
-          match: {
-            select: {
-              playerLightId: true,
-              playerDarkId: true
-            }
-          }
-        }
-      });
-      if (!existing) return res.status(404).json({ error: 'Dispute case not found' });
-      if (
-        existing.raisedBy === req.user.id ||
-        existing.match?.playerLightId === req.user.id ||
-        existing.match?.playerDarkId === req.user.id
-      ) {
-        await audit(req, 'dispute.decide.self_review_blocked', {
-          outcome: 'DENIED',
-          targetType: 'dispute',
-          targetId: req.params.id
-        });
-        return res.status(403).json({
-          error: 'Administrators cannot adjudicate a dispute they raised or participated in'
-        });
-      }
-      if (!['OPEN', 'UNDER_REVIEW'].includes(existing.status)) {
-        return res.status(409).json({ error: 'Dispute is already decided' });
-      }
-      const decided = await runWithAuditTx(async (tx) => {
-        const updated = await tx.disputeCase.update({
-          where: { id: req.params.id },
-          data: {
-            status,
-            resolution: resolution.trim(),
-            decidedBy: req.user.id,
-            decidedAt: new Date()
-          }
-        });
+const handleDisputeDecision = async (req, res, next) => {
+  try {
+    const { status, resolution, resultCorrection, moneyAdjustment } = req.body ?? {};
+    if (!['RESOLVED', 'DISMISSED'].includes(status)) {
+      return res.status(400).json({ error: 'status must be RESOLVED or DISMISSED' });
+    }
+    if (typeof resolution !== 'string' || resolution.trim() === '') {
+      return res.status(400).json({ error: 'resolution is required' });
+    }
+
+    let parsedMoneyAdjustment = null;
+    if (moneyAdjustment) {
+      if (!(await hasPermission(req.user.id, PERMISSIONS.LEDGER_ADJUST))) {
         await audit(req, 'dispute.decide', {
           targetType: 'dispute',
           targetId: req.params.id,
-          metadata: { status, resolution: resolution.trim() },
-          dbp: tx
+          outcome: 'DENIED',
+          metadata: { reason: 'money_adjustment_requires_ledger.adjust' }
         });
-        return updated;
+        return res.status(403).json({
+          error: { code: 'FORBIDDEN', message: 'Money adjustment on a dispute requires the ledger.adjust permission' }
+        });
+      }
+      if (!moneyAdjustment.userId || !['CREDIT', 'DEBIT'].includes(moneyAdjustment.direction)) {
+        return res.status(400).json({ error: 'moneyAdjustment requires userId and direction (CREDIT or DEBIT)' });
+      }
+      const amount = parseMinorUnits(moneyAdjustment.amountMinorUnits);
+      if (amount === null || amount === 0n) {
+        return res.status(400).json({ error: 'amountMinorUnits must be a positive minor-unit string' });
+      }
+      parsedMoneyAdjustment = { ...moneyAdjustment, amountMinorUnits: amount };
+    }
+
+    let parsedCorrection = null;
+    if (resultCorrection) {
+      const winnerId =
+        typeof resultCorrection.winnerId === 'string' && resultCorrection.winnerId.trim() !== ''
+          ? resultCorrection.winnerId
+          : null;
+      const endReason =
+        typeof resultCorrection.endReason === 'string' && resultCorrection.endReason.trim() !== ''
+          ? resultCorrection.endReason
+          : null;
+      if (!winnerId) {
+        return res.status(400).json({ error: 'resultCorrection requires a winnerId' });
+      }
+      parsedCorrection = { winnerId, endReason };
+    }
+
+    const existing = await prisma.disputeCase.findUnique({
+      where: { id: req.params.id },
+      include: {
+        match: {
+          select: {
+            playerLightId: true,
+            playerDarkId: true,
+            winnerId: true,
+            endReason: true
+          }
+        }
+      }
+    });
+    if (!existing) return res.status(404).json({ error: 'Dispute case not found' });
+    if (
+      existing.raisedBy === req.user.id ||
+      existing.match?.playerLightId === req.user.id ||
+      existing.match?.playerDarkId === req.user.id
+    ) {
+      await audit(req, 'dispute.decide.self_review_blocked', {
+        outcome: 'DENIED',
+        targetType: 'dispute',
+        targetId: req.params.id
       });
-      res.json({ disputeCase: decided });
+      return res.status(403).json({
+        error: 'Administrators cannot adjudicate a dispute they raised or participated in'
+      });
+    }
+    if (!['OPEN', 'UNDER_REVIEW'].includes(existing.status)) {
+      return res.status(409).json({ error: 'Dispute is already decided' });
+    }
+
+    let correction = null;
+    const decided = await runWithAuditTx(async (tx) => {
+      const updated = await tx.disputeCase.update({
+        where: { id: req.params.id },
+        data: {
+          status,
+          resolution: resolution.trim(),
+          decidedBy: req.user.id,
+          decidedAt: new Date()
+        }
+      });
+      if (parsedCorrection && typeof tx.matchResultCorrection?.create === 'function') {
+        correction = await tx.matchResultCorrection.create({
+          data: {
+            matchId: existing.matchId ?? updated.matchId,
+            disputeCaseId: req.params.id,
+            priorWinnerId: existing.match?.winnerId ?? null,
+            correctedWinnerId: parsedCorrection.winnerId,
+            priorEndReason: existing.match?.endReason ?? null,
+            correctedEndReason: parsedCorrection.endReason,
+            reason: resolution.trim(),
+            decidedBy: req.user.id
+          }
+        });
+      }
+      await audit(req, 'dispute.decide', {
+        targetType: 'dispute',
+        targetId: req.params.id,
+        metadata: {
+          status,
+          resolution: resolution.trim(),
+          resultCorrection: Boolean(parsedCorrection),
+          moneyAdjustment: Boolean(parsedMoneyAdjustment)
+        },
+        dbp: tx
+      });
+      return updated;
+    });
+
+    const raisedBy = decided?.raisedBy ?? existing.raisedBy;
+    const matchId = decided?.matchId ?? existing.matchId;
+    if (raisedBy) {
+      try {
+        await NotificationService.create(
+          raisedBy,
+          'DISPUTE_RESOLVED',
+          status === 'RESOLVED' ? 'Dispute Resolved' : 'Dispute Dismissed',
+          `Your dispute was ${status.toLowerCase()}: ${resolution.trim()}`,
+          `/profile/dispute-status?id=${req.params.id}&match=${matchId ?? ''}`,
+          matchId ?? null
+        );
+      } catch (_) {}
+    }
+
+    let adjustment = null;
+    if (parsedMoneyAdjustment) {
+      try {
+        adjustment = await AdminService.postAdjustment({
+          userId: parsedMoneyAdjustment.userId,
+          amountMinorUnits: parsedMoneyAdjustment.amountMinorUnits,
+          direction: parsedMoneyAdjustment.direction,
+          reason: resolution.trim(),
+          reference: `dispute:${req.params.id}`,
+          actorId: req.user.id
+        });
+        await audit(req, 'ledger.adjustment', {
+          targetType: 'user',
+          targetId: parsedMoneyAdjustment.userId,
+          metadata: {
+            direction: parsedMoneyAdjustment.direction,
+            amountMinorUnits: parsedMoneyAdjustment.amountMinorUnits.toString(),
+            reference: `dispute:${req.params.id}`,
+            transactionId: adjustment?.transactionId ?? null
+          }
+        });
+      } catch (adjError) {
+        await audit(req, 'ledger.adjustment', {
+          targetType: 'dispute',
+          targetId: req.params.id,
+          outcome: 'FAILURE',
+          metadata: { reference: `dispute:${req.params.id}`, reason: adjError.message }
+        });
+        return res.status(422).json({
+          error: {
+            code: 'ADJUSTMENT_FAILED',
+            message: adjError.message,
+            decisionRecorded: true,
+            retryVia: { path: '/admin/ledger/adjustments', reference: `dispute:${req.params.id}` }
+          }
+        });
+      }
+    }
+
+    res.json({
+      disputeCase: decided,
+      ...(correction ? { correction } : {}),
+      ...(adjustment ? { adjustment } : {})
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+adminRouter.post(
+  '/disputes/:id/decide',
+  requirePermission(PERMISSIONS.DISPUTES_MANAGE),
+  handleDisputeDecision
+);
+
+adminRouter.post(
+  '/disputes/:id/decision',
+  requirePermission(PERMISSIONS.DISPUTES_MANAGE),
+  handleDisputeDecision
+);
+
+// ---------------------------------------------------------------------------
+// Match evidence (GAME_OPERATIONS / SUPER_ADMIN) — contract §9:
+// GET /admin/matches/{matchId}/evidence. Read-only replay/evidence view.
+// ---------------------------------------------------------------------------
+const MATCH_EVIDENCE_EVENT_CAP = 1000;
+
+adminRouter.get(
+  '/matches/:matchId/evidence',
+  requirePermission(PERMISSIONS.MATCH_EVIDENCE_READ),
+  async (req, res, next) => {
+    try {
+      const match = await prisma.match.findUnique({
+        where: { id: req.params.matchId },
+        include: {
+          participants: {
+            include: {
+              user: {
+                select: {
+                  id: true,
+                  email: true,
+                  username: true,
+                  displayName: true,
+                  avatar: true,
+                  tier: true,
+                  kycStatus: true,
+                  isBanned: true
+                }
+              }
+            }
+          },
+          stakeReservations: { orderBy: { createdAt: 'asc' } },
+          settlements: { orderBy: { createdAt: 'asc' } },
+          receipts: { orderBy: { createdAt: 'asc' } },
+          gameEvents: { orderBy: { createdAt: 'asc' }, take: MATCH_EVIDENCE_EVENT_CAP },
+          connectionEvents: { orderBy: { createdAt: 'asc' }, take: MATCH_EVIDENCE_EVENT_CAP },
+          gameState: true,
+          snapshots: { orderBy: { createdAt: 'asc' }, take: MATCH_EVIDENCE_EVENT_CAP }
+        }
+      });
+      if (!match) return res.status(404).json({ error: 'Match not found' });
+
+      const moves = await prisma.matchMove.findMany({
+        where: { matchId: req.params.matchId },
+        orderBy: { moveNumber: 'asc' },
+        take: MATCH_EVIDENCE_EVENT_CAP,
+        select: {
+          moveNumber: true,
+          playerId: true,
+          fromSquare: true,
+          toSquare: true,
+          capturedSquares: true,
+          isKingMove: true,
+          path: true,
+          clientMoveId: true,
+          stateVersion: true,
+          createdAt: true
+        }
+      });
+
+      const disputes = await prisma.disputeCase.findMany({
+        where: { matchId: req.params.matchId },
+        orderBy: { createdAt: 'asc' },
+        include: { evidence: { orderBy: { uploadedAt: 'asc' } } }
+      });
+
+      const corrections =
+        typeof prisma.matchResultCorrection?.findMany === 'function'
+          ? await prisma.matchResultCorrection.findMany({
+              where: { matchId: req.params.matchId },
+              orderBy: { createdAt: 'asc' }
+            })
+          : [];
+
+      res.json({
+        match,
+        moves,
+        disputes,
+        resultCorrections: corrections,
+        evidenceCaps: {
+          moves: moves.length,
+          gameEvents: match.gameEvents?.length ?? 0,
+          connectionEvents: match.connectionEvents?.length ?? 0,
+          snapshots: match.snapshots?.length ?? 0
+        }
+      });
     } catch (error) {
       next(error);
     }
@@ -1878,6 +2248,48 @@ adminRouter.patch(
       res.json({ supportCase });
     } catch (error) {
       if (error.name === 'ResourceNotFoundError') return res.status(404).json({ error: error.message });
+      next(error);
+    }
+  }
+);
+
+adminRouter.post(
+  '/support/cases/:caseId/assign',
+  requirePermission(PERMISSIONS.DISPUTES_MANAGE),
+  async (req, res, next) => {
+    try {
+      const { assignedAdminUserId = null } = req.body ?? {};
+      const updated = await assignSupportCase(req.params.caseId, assignedAdminUserId);
+      await audit(req, 'support.assign', {
+        targetType: 'support-case',
+        targetId: req.params.caseId,
+        metadata: { assignedAdminUserId }
+      });
+      res.json(updated);
+    } catch (error) {
+      if (error.name === 'SupportCaseNotFoundError') return res.status(404).json({ error: error.message });
+      next(error);
+    }
+  }
+);
+
+adminRouter.post(
+  '/support/cases/:caseId/transition',
+  requirePermission(PERMISSIONS.DISPUTES_MANAGE),
+  async (req, res, next) => {
+    try {
+      const { status, note = null } = req.body ?? {};
+      const updated = await transitionSupportCase(req.params.caseId, { status, note });
+      await audit(req, 'support.transition', {
+        targetType: 'support-case',
+        targetId: req.params.caseId,
+        metadata: { status }
+      });
+      res.json(updated);
+    } catch (error) {
+      if (error.name === 'SupportCaseError') return res.status(400).json({ error: error.message });
+      if (error.name === 'SupportCaseNotFoundError') return res.status(404).json({ error: error.message });
+      if (error.name === 'SupportCaseClosedError') return res.status(409).json({ error: error.message });
       next(error);
     }
   }

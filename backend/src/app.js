@@ -16,7 +16,9 @@ import {
   matchRateLimiter,
   calloutRateLimiter,
   matchmakingRateLimiter,
-  notificationRateLimiter
+  notificationRateLimiter,
+  playersRateLimiter,
+  supportRateLimiter
 } from './middleware/rateLimit.js';
 import { requestIdMiddleware, finalErrorHandler } from './middleware/requestId.js';
 import { requireCsrfProtection } from './middleware/csrf.js';
@@ -25,13 +27,22 @@ import { authRouter } from './modules/auth/controller.js';
 import { meRouter } from './modules/me/controller.js';
 import { adminRouter } from './modules/admin/controller.js';
 import { matchRouter } from './modules/match/controller.js';
+import { openMatchRouter } from './modules/v2/openMatchesController.js';
+import { freePlayRouter } from './modules/v2/freePlayController.js';
+import { disputeUserRouter } from './modules/disputes/controller.js';
 import { calloutRouter } from './modules/callout/controller.js';
 import { matchmakingRouter } from './modules/matchmaking/controller.js';
-import { walletRouter } from './modules/wallet/controller.js';
+import { walletRouter, depositsRouter } from './modules/wallet/controller.js';
+import { withdrawalUserRouter } from './modules/withdrawal/controller.js';
 import { webhookRouter } from './modules/payment/webhookController.js';
+import { paymentsRouter } from './modules/payment/returnRouter.js';
+import { verificationWebhookRouter } from './modules/verification/webhookController.js';
 import { notificationRouter } from './modules/notification/controller.js';
 import { verificationRouter } from './modules/verification/controller.js';
 import { saferPlayRouter } from './modules/saferPlay/controller.js';
+import { supportRouter } from './modules/support/controller.js';
+import { playersRouter } from './modules/players/controller.js';
+import { playerChallengeRouter } from './modules/players/challengeController.js';
 import { MaintenanceService } from './modules/maintenance/service.js';
 
 // Fail closed at boot outside NODE_ENV=test if required signing/encryption
@@ -107,6 +118,7 @@ if (process.env.APP_ENFORCE_TLS === 'true') {
 // so player traffic cannot starve providers while unauthenticated floods are capped.
 app.use(requestIdMiddleware);
 app.use('/webhooks', webhookRateLimiter, webhookRouter);
+app.use('/webhooks', webhookRateLimiter, verificationWebhookRouter);
 
 app.use(express.json());
 app.use(httpLogger);
@@ -146,13 +158,18 @@ app.get('/api/v1/maintenance/status', async (_req, res, next) => {
 app.use(MaintenanceService.middleware());
 
 app.use('/api/v1/me', meRouter);
-app.use('/api/v1/matches', matchRateLimiter, matchRouter);
+app.use('/api/v1/matches', matchRateLimiter, freePlayRouter, openMatchRouter, matchRouter, disputeUserRouter);
 app.use('/api/v1/callouts', calloutRateLimiter, calloutRouter);
 app.use('/api/v1/matchmaking', matchmakingRateLimiter, matchmakingRouter);
 app.use('/api/v1/wallet', walletRateLimiter, walletRouter);
+app.use('/api/v1/deposits', walletRateLimiter, depositsRouter);
+app.use('/api/v1/payments', walletRateLimiter, paymentsRouter);
+app.use('/api/v1/withdrawals', walletRateLimiter, withdrawalUserRouter);
 app.use('/api/v1/verification', verificationRateLimiter, verificationRouter);
 app.use('/api/v1/safer-play', saferPlayRateLimiter, saferPlayRouter);
+app.use('/api/v1/support', supportRateLimiter, supportRouter);
 app.use('/api/v1/notifications', notificationRateLimiter, notificationRouter);
+app.use('/api/v1/players', playersRateLimiter, playerChallengeRouter, playersRouter);
 
 // Liveness probe: the process is up. No dependencies are checked here — that
 // is /ready's job (readiness). Kept cheap and always 200 so load balancers and

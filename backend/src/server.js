@@ -15,6 +15,15 @@ import { startOutboxDrainer } from './jobs/outboxDrainer.js';
 import { startProviderFollowUp } from './jobs/providerFollowUp.js';
 import { startFinancialReconciliation } from './jobs/financialReconciliation.js';
 import { startGameRecovery } from './sockets/gameRecovery.js';
+import { startReadyGateSweep } from './jobs/readyGateSweep.js';
+import { startStakeLockSweep } from './jobs/stakeLockSweep.js';
+import { startChallengeExpirySweep } from './jobs/challengeExpirySweep.js';
+import { startOpenMatchExpirySweep } from './jobs/openMatchExpirySweep.js';
+import { startVerificationExpirySweep } from './jobs/verificationExpiry.js';
+import { startDepositQuoteExpirySweep } from './jobs/depositQuoteExpiry.js';
+import { ensureActiveConfigVersions } from './services/configVersionsService.js';
+import { startFreePlayBotSweep, scheduleBotTurn } from './sockets/freePlayRuntime.js';
+import { registerAfterMoveAcceptedHook, registerAfterJoinHook } from './sockets/gameManager.js';
 
 const PORT = process.env.PORT || 3000;
 
@@ -34,7 +43,24 @@ const startBackgroundJobs = () => {
   startProviderFollowUp();
   startFinancialReconciliation();
   startGameRecovery();
+  startReadyGateSweep();
+  startStakeLockSweep();
+  startChallengeExpirySweep();
+  startOpenMatchExpirySweep();
+  startVerificationExpirySweep();
+  startDepositQuoteExpirySweep();
+  startFreePlayBotSweep();
 };
+
+// The free-play bot answers the human's move and opens a game the bot holds
+// the first move in. Both are registered as hooks so the socket core never
+// imports the free-play runtime (the dependency stays one-directional).
+registerAfterMoveAcceptedHook(async ({ matchId }) => {
+  await scheduleBotTurn({ matchId });
+});
+registerAfterJoinHook(async ({ matchId }) => {
+  await scheduleBotTurn({ matchId });
+});
 
 // Wait (bounded) for Redis so the shared rate limiter is in service before the
 // first request. Degrades to per-process memory if Redis is not reachable.
@@ -46,6 +72,12 @@ const server = app.listen(PORT, () => {
 
 // Initialize Socket.IO
 initSocketServer(server);
+
+// Seed the frozen ruleset + active platform-config version once (idempotent),
+// so matches created from here on are stamped with a ruleset/config version.
+ensureActiveConfigVersions().catch((err) => {
+  logger.error({ err }, 'Failed to seed active config versions');
+});
 
 // Start background jobs AFTER the server and socket layer are up.
 startBackgroundJobs();
