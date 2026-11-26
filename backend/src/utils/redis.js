@@ -3,12 +3,13 @@ import logger from './logger.js';
 
 let redis = null;
 
-if (process.env.REDIS_URL) {
+if (process.env.REDIS_URL && (process.env.NODE_ENV !== 'test' || process.env.RUN_REDIS_INTEGRATION === '1')) {
   redis = new Redis(process.env.REDIS_URL, {
     maxRetriesPerRequest: 1,
     enableOfflineQueue: false,
     family: 4,
     retryStrategy(times) {
+      if (times > 3) return null;
       return Math.min(times * 200, 2000);
     }
   });

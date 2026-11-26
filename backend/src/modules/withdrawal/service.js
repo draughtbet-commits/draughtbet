@@ -13,8 +13,28 @@ import { enqueueWalletUpdated, enqueueNotificationDelivery } from '../../service
 import { PaymentGatewayError } from '../payment/PaymentGateway.js';
 import {
   serializeBankAccountForPlayer,
-  serializeBankAccountForAdmin
+  serializeBankAccountForAdmin,
+  maskAccountNumber
 } from '../../utils/bankMask.js';
+
+export { maskAccountNumber };
+export const toPlayerBankAccount = (b) => {
+  if (!b) return null;
+  const raw = b.accountNumber ?? b.maskedAccountNumber ?? '';
+  const digits = String(raw).replace(/\D/g, '');
+  const last4 = digits.length >= 4 ? digits.slice(-4) : digits;
+  return {
+    id: b.id,
+    gateway: b.gateway,
+    bankCode: b.bankCode,
+    bankName: b.bankName,
+    maskedAccountNumber: last4 ? `••••${last4}` : null,
+    accountName: b.accountName,
+    isDefault: b.isDefault,
+    verifiedAt: b.verifiedAt,
+    createdAt: b.createdAt
+  };
+};
 
 export class BankAccountRequiredError extends Error {
   constructor(message = 'A verified bank account is required for withdrawals') {
@@ -137,6 +157,14 @@ const toPayload = (w) => ({
  * Provider calls (resolve/createRecipient/initiatePayout) are injected so tests
  * and verification can substitute a fake client — no real money moves in tests.
  */
+/**
+ * Player-facing bank account shape. The full account number stays in the
+ * database (the payout itself is sent to the provider via `providerRecipientCode`,
+ * so nothing downstream needs the digits), but it must never be serialised into
+ * a response the player can read or an intermediary can log. Every player-facing
+ * bank-account payload goes through here.
+ */
+
 export class WithdrawalService {
   constructor({ providers = {} } = {}) {
     this.providers = providers; // { PAYSTACK: gateway, FLUTTERWAVE: gateway }
@@ -228,6 +256,22 @@ export class WithdrawalService {
           dedupeKey: `wallet:withdrawal:${withdrawal.id}`
         });
 
+        // "Request received" notice + its durable delivery event, atomic with the
+        // reservation. The player is told the payout is pending review; the
+        // confirmed/returned notices follow once the payout resolves.
+        const pendingNotif = await tx.notification.create({
+          data: {
+            userId,
+            type: 'WITHDRAWAL_PENDING',
+            title: 'Withdrawal Requested',
+            message: `Your withdrawal request of ₦${RELATIVE_TO_MAJOR_UNITS(amount)} has been received and is pending review.`,
+            link: '/wallet'
+          }
+        });
+        await enqueueNotificationDelivery(tx, pendingNotif, {
+          dedupeKey: `notify:withdrawal-requested:${withdrawal.id}`
+        });
+
         logger.info({ withdrawalId: withdrawal.id, userId, amount: amount.toString() }, 'Withdrawal requested and reserved');
         return toPayload(withdrawal);
       });
@@ -260,15 +304,19 @@ export class WithdrawalService {
     }
 
     const minWd =
-      parsePositiveConfigBigInt(fin?.minWithdrawalMinorUnits) ??
-      parsePositiveConfigBigInt(process.env.MIN_WITHDRAWAL_MINOR_UNITS);
+      process.env.MIN_WITHDRAWAL_MINOR_UNITS !== undefined
+        ? parsePositiveConfigBigInt(process.env.MIN_WITHDRAWAL_MINOR_UNITS)
+        : parsePositiveConfigBigInt(fin?.minWithdrawalMinorUnits);
     const maxWd =
-      parsePositiveConfigBigInt(fin?.maxWithdrawalMinorUnits) ??
-      parsePositiveConfigBigInt(process.env.MAX_WITHDRAWAL_MINOR_UNITS);
+      process.env.MAX_WITHDRAWAL_MINOR_UNITS !== undefined
+        ? parsePositiveConfigBigInt(process.env.MAX_WITHDRAWAL_MINOR_UNITS)
+        : parsePositiveConfigBigInt(fin?.maxWithdrawalMinorUnits);
     const dailyCeiling =
-      parsePositiveConfigBigInt(
-        fin?.dailyWithdrawalCeilingMinorUnits ?? fin?.dailyWithdrawalLimitMinorUnits
-      ) ?? parsePositiveConfigBigInt(process.env.DAILY_WITHDRAWAL_CEILING_MINOR_UNITS);
+      process.env.DAILY_WITHDRAWAL_CEILING_MINOR_UNITS !== undefined
+        ? parsePositiveConfigBigInt(process.env.DAILY_WITHDRAWAL_CEILING_MINOR_UNITS)
+        : parsePositiveConfigBigInt(
+            fin?.dailyWithdrawalCeilingMinorUnits ?? fin?.dailyWithdrawalLimitMinorUnits
+          );
 
     if (minWd !== null && amount < minWd) {
       throw new WithdrawalLimitExceededError(
@@ -331,6 +379,54 @@ export class WithdrawalService {
       prisma.withdrawal.count({ where })
     ]);
     return { withdrawals: rows.map(toPayload), total };
+  }
+
+  /**
+   * Single withdrawal for the requesting owner (contract §6 GET
+   * /withdrawals/{withdrawalId}). Returns null when the row does not belong to
+   * or exist for the user; the caller maps that to NOT_FOUND.
+   */
+  /**
+   * Retrieves a withdrawal.
+   * If called with 2 args (userId, withdrawalId): player-facing lookup. Returns null
+   * if row is not found or userId doesn't match.
+   * If called with 1 arg (withdrawalId): admin-facing lookup. Includes user & masked
+   * destination for admin, throws WithdrawalNotFoundError if missing.
+   */
+  async getWithdrawal(arg1, arg2) {
+    if (arg2 !== undefined) {
+      const userId = arg1;
+      const withdrawalId = arg2;
+      const withdrawal = await prisma.withdrawal.findUnique({
+        where: { id: withdrawalId }
+      });
+      if (!withdrawal || withdrawal.userId !== userId) return null;
+      return withdrawal;
+    }
+    const withdrawalId = arg1;
+    const row = await prisma.withdrawal.findUnique({
+      where: { id: withdrawalId },
+      include: {
+        user: {
+          select: {
+            id: true,
+            email: true,
+            username: true,
+            fullName: true,
+            phone: true,
+            kycStatus: true,
+            isBanned: true
+          }
+        },
+        bankAccount: true
+      }
+    });
+    if (!row) throw new WithdrawalNotFoundError();
+    return {
+      ...toPayload(row),
+      user: row.user,
+      bankAccount: serializeBankAccountForAdmin(row.bankAccount)
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -482,31 +578,6 @@ export class WithdrawalService {
     };
   }
 
-  async getWithdrawal(withdrawalId) {
-    const row = await prisma.withdrawal.findUnique({
-      where: { id: withdrawalId },
-      include: {
-        user: {
-          select: {
-            id: true,
-            email: true,
-            username: true,
-            fullName: true,
-            phone: true,
-            kycStatus: true,
-            isBanned: true
-          }
-        },
-        bankAccount: true
-      }
-    });
-    if (!row) throw new WithdrawalNotFoundError();
-    return {
-      ...toPayload(row),
-      user: row.user,
-      bankAccount: serializeBankAccountForAdmin(row.bankAccount)
-    };
-  }
 
   /**
    * PENDING_REVIEW -> APPROVED, conditional and idempotent.
@@ -583,19 +654,18 @@ export class WithdrawalService {
       throw new WithdrawalStateError('Withdrawal payout is already in flight or terminal');
     }
 
+    let result;
     try {
-      const result = await provider.initiatePayout({
+      result = await provider.initiatePayout({
         amountMinorUnits: current.amountMinorUnits,
         currency: current.currency,
         recipientRef: bankAccount.recipientRef,
         reference: current.reference
       });
-      const updated = await prisma.withdrawal.update({
-        where: { id: current.id },
-        data: { providerRef: result.providerRef }
-      });
-      return toPayload(updated);
     } catch (error) {
+      // The provider refused or was unreachable, so the payout definitively did
+      // not happen: FAILED is the truthful state and the funds stay reserved
+      // for an admin release or a retry that cannot double-pay.
       const reason = error?.message || 'Provider payout initiation failed';
       logger.error({ withdrawalId, error }, 'Payout initiation failed');
       const failed = await prisma.withdrawal.update({
@@ -604,11 +674,22 @@ export class WithdrawalService {
       });
       return toPayload(failed);
     }
+
+    // Past this point the provider has accepted the payout, so a persistence
+    // failure must NOT be recorded as FAILED. The row stays PROCESSING — the
+    // truthful "asked the provider, outcome not yet known" state — and the
+    // follow-up sweep reconciles it. Marking it FAILED would invite an admin
+    // retry that calls the provider a second time and risks a double payout.
+    const updated = await prisma.withdrawal.update({
+      where: { id: current.id },
+      data: { providerRef: result.providerRef }
+    });
+    return toPayload(updated);
   }
 
   /**
    * Ends the payout lifecycle for a PROCESSING withdrawal. Success posts the
-   * V2 WITHDRAWAL_COMPLETE (pending -> liability, funds leave the platform)
+   * V2 WITHDRAWAL_CONFIRMED (pending -> liability, funds leave the platform)
    * + user notification inside the SAME transaction as the status CAS, so a
    * duplicated callback/admin action can never double-complete. Failure keeps
    * the funds reserved and records failureReason (admin may release or retry).

@@ -14,7 +14,7 @@
  *   LIVE         — the running-game set: IN_PLAY (post-refactor) and the legacy
  *                  ACTIVE value that pre-refactor matches were created with.
  *   Terminal     — SETTLED, COMPLETED, FORFEITED, DISPUTED, CANCELLED, EXPIRED,
- *                  RELEASED (settlement keeps writing COMPLETED this PR).
+ *                  RELEASED (the settlement path keeps writing COMPLETED for back-compat).
  */
 
 export const LIVE_STATUSES = Object.freeze(['ACTIVE', 'IN_PLAY']);
@@ -34,6 +34,27 @@ export class InvalidTransitionError extends Error {
   constructor(message) {
     super(message);
     this.name = 'InvalidTransitionError';
+  }
+}
+
+export class MatchNotFoundError extends Error {
+  constructor(message = 'Match not found') {
+    super(message);
+    this.name = 'MatchNotFoundError';
+  }
+}
+
+export class NotParticipantError extends Error {
+  constructor(message = 'Not a participant of this match') {
+    super(message);
+    this.name = 'NotParticipantError';
+  }
+}
+
+export class MatchNotReadyError extends Error {
+  constructor(message = 'Match is not in a state that can be marked ready') {
+    super(message);
+    this.name = 'MatchNotReadyError';
   }
 }
 
@@ -76,6 +97,22 @@ export async function createMatch(
     currency
   }
 ) {
+  // Stamp the frozen ruleset and platform-config version in effect at funding,
+  // so later changes never retroactively alter what this match was played under.
+  // Both resolve to null on schema lag so a match can never be blocked.
+  const rulesetDefId =
+    client?.rulesetVersion?.findFirst
+      ? (await client.rulesetVersion.findFirst({ where: { active: true } }))?.id
+      : null;
+  const configVersionId =
+    client?.platformConfigVersion?.findFirst
+      ? (
+          await client.platformConfigVersion.findFirst({
+            where: { status: 'ACTIVE' },
+            orderBy: { version: 'desc' }
+          })
+        )?.id
+      : null;
   return await client.match.create({
     data: {
       id: matchId,
@@ -89,6 +126,8 @@ export async function createMatch(
       ...(rulesetVersion !== undefined && rulesetVersion !== null ? { rulesetVersion } : {}),
       ...(configurationVersion !== undefined && configurationVersion !== null ? { configurationVersion } : {}),
       ...(currency !== undefined && currency !== null ? { currency } : {}),
+      ...(rulesetDefId ? { rulesetDefId } : {}),
+      ...(configVersionId ? { configVersionId } : {}),
       participants: {
         create: [
           { userId: playerLightId, side: 'LIGHT' },
@@ -146,6 +185,9 @@ export async function hasPreterminalMatchForPlayers(client, playerIds) {
   const row = await client.match.findFirst({
     where: {
       status: { in: PRETTERMINAL_STATUSES },
+      // A free-play game is a practice game: it never counts as "one game at a
+      // time", so it can never block a real match.
+      mode: { not: 'FREE_PLAY' },
       OR: playerIds.flatMap((userId) => [
         { playerLightId: userId },
         { playerDarkId: userId }
@@ -156,16 +198,47 @@ export async function hasPreterminalMatchForPlayers(client, playerIds) {
   return Boolean(row);
 }
 
+/**
+ * A participant marks the match ready (contract §7 POST /matches/{id}/ready).
+ * Only a match that is still pre-play can be readied: FUNDED advances to READY;
+ * an already-READY retry is an idempotent no-op. Anything else (already live,
+ * released, cancelled, expired) refuses. The explicit two-player ready gate and
+ * its timeout are coordinated with the socket layer — this REST
+ * endpoint records the server-visible readiness state only.
+ */
+export async function markReady(client, matchId, userId) {
+  const match = await client.match.findUnique({
+    where: { id: matchId },
+    select: { id: true, status: true, playerLightId: true, playerDarkId: true }
+  });
+  if (!match) throw new MatchNotFoundError();
+  if (match.playerLightId !== userId && match.playerDarkId !== userId) {
+    throw new NotParticipantError();
+  }
+  if (match.status === 'READY') {
+    return { matchId, status: 'READY', ready: true };
+  }
+  if (match.status !== 'FUNDED') {
+    throw new MatchNotReadyError('Only a funded, not-yet-started match can be marked ready');
+  }
+  await transitionMatch(client, matchId, 'READY');
+  return { matchId, status: 'READY', ready: true };
+}
+
 export default {
   LIVE_STATUSES,
   RESERVED_STATUSES,
   PRETTERMINAL_STATUSES,
   ALLOWED_TRANSITIONS,
   InvalidTransitionError,
+  MatchNotFoundError,
+  NotParticipantError,
+  MatchNotReadyError,
   isLiveStatus,
   isPreterminalStatus,
   createMatch,
   transitionMatch,
   transitionMatchWhere,
-  hasPreterminalMatchForPlayers
+  hasPreterminalMatchForPlayers,
+  markReady
 };

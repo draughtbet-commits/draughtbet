@@ -6,6 +6,19 @@ import _prisma from '../../utils/db.js';
 import _redis, { isRedisReady } from '../../utils/redis.js';
 import { GeoService } from '../../services/geoService.js';
 import { getLedgerAvailable, ensureUserAccounts } from '../../services/ledgerService.js';
+import {
+  createVerificationChallenge,
+  verifyVerificationChallenge,
+  CONTACT_VERIFY_PURPOSES,
+  RESET_PURPOSE,
+  OTP_TTL_SECONDS,
+  RESEND_AFTER_SECONDS,
+  VerificationChallengeError
+} from './verificationChallengeService.js';
+import { getDeliveryProvider } from './deliveryProvider.js';
+import { verifyGoogleIdToken } from './googleProvider.js';
+import { sendEmail } from '../../services/emailService.js';
+import { welcomeEmail, passwordChangedEmail } from '../../services/emailTemplates.js';
 
 let prisma = _prisma;
 let redis = _redis;
@@ -22,7 +35,8 @@ const DUMMY_PASSWORD_HASH =
 
 const jwtSecret = getJwtSecret();
 
-const ACCESS_TOKEN_EXPIRY = '15m';
+// Honours JWT_EXPIRES_IN from the environment.
+const getAccessTokenExpiry = () => process.env.JWT_EXPIRES_IN || '15m';
 const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 const ACCESS_TOKEN_TTL_MS = ACCESS_TOKEN_TTL_SECONDS * 1000;
 const SESSION_FAMILY_CACHE_TTL_SECONDS = 30;
@@ -147,6 +161,22 @@ function normalizePhone(phone) {
   return `+${digits}`;
 }
 
+// Masks the identifier a user typed so the recovery screen can echo it back
+// ("w*****@example.com" / "****1234") without the response revealing whether
+// the account exists. Derived purely from the request, so it leaks nothing.
+function maskContact(identifier) {
+  const value = (identifier ?? '').trim();
+  if (value.includes('@')) {
+    const [local, domain] = value.split('@');
+    const head = local.slice(0, 1);
+    const stars = '*'.repeat(Math.max(local.length - 1, 1));
+    return `${head}${stars}@${domain}`;
+  }
+  const digits = value.replace(/\D/g, '');
+  if (digits.length > 4) return `${'*'.repeat(digits.length - 4)}${digits.slice(-4)}`;
+  return value;
+}
+
 export class AuthService {
   static __setPrisma(mockPrisma) {
     prisma = mockPrisma;
@@ -162,7 +192,7 @@ export class AuthService {
     loginFailuresMap.clear();
   }
 
-  static async register({ email, phone, username, fullName, address, password, dateOfBirth, fingerprintHash, countryCode, geoBinding }) {
+  static async register({ email, phone, username, fullName, address, password, dateOfBirth, fingerprintHash, countryCode, geoBinding, googleIdToken }) {
     // Geo evidence gate: a registration must carry the country the server
     // resolved (POST /auth/geo-locate) plus the opaque binding that proves it.
     if (!countryCode) {
@@ -181,26 +211,42 @@ export class AuthService {
     const dob = new Date(dateOfBirth);
     const ageVerified = computeAge(dob) >= 18;
 
+    // A Google sign-up still has to pass the geo/age gates above (Google does
+    // not supply either), but it replaces the password: the identity is proven
+    // by the verified Google token, so email ownership is already established.
+    let googleProfile = null;
+    if (googleIdToken) {
+      googleProfile = await verifyGoogleIdToken(googleIdToken);
+      if (email && email.trim().toLowerCase() !== googleProfile.email) {
+        throw new Error('Google email mismatch');
+      }
+      email = googleProfile.email;
+    }
+
     try {
-      const passwordHash = await bcrypt.hash(password, 12);
+      // Google accounts have no password; give them an unguessable random one
+      // so password login stays impossible until they set one via recovery.
+      const passwordHash = await bcrypt.hash(password ?? crypto.randomBytes(32).toString('hex'), 12);
       const normalizedEmail = email ? email.trim().toLowerCase() : undefined;
       const normalizedPhone = normalizePhone(phone);
       const fallbackEmail =
         normalizedEmail ||
         (normalizedPhone ? `${normalizedPhone.replace(/\D/g, '')}@phone.draughtbet.local` : undefined);
 
-const user = await prisma.$transaction(async (tx) => {
-      const newUser = await tx.user.create({
-        data: {
-          email: fallbackEmail,
-          phone: normalizedPhone,
-          username: username ? username.trim() : undefined,
-          fullName: fullName ? fullName.trim() : undefined,
-          address: address ? address.trim() : undefined,
+      const user = await prisma.$transaction(async (tx) => {
+        const newUser = await tx.user.create({
+          data: {
+            email: fallbackEmail,
+            phone: normalizedPhone,
+            username: username ? username.trim() : undefined,
+            fullName: (fullName ? fullName.trim() : undefined) ?? googleProfile?.name ?? undefined,
+            address: address ? address.trim() : undefined,
           passwordHash,
           dateOfBirth: dob,
           isBanned: false, // Explicit requirement
           ageVerified,
+          emailVerified: Boolean(googleProfile),
+          googleId: googleProfile?.sub,
           countryCode: countryCode.toUpperCase(),
           eligibility: {
             create: {
@@ -212,7 +258,7 @@ const user = await prisma.$transaction(async (tx) => {
           },
           wallet: {
             create: {
-              currency: 'NGN' // Phase 1 default
+              currency: 'NGN' // default currency
             }
           },
           devices: fingerprintHash
@@ -233,6 +279,10 @@ const user = await prisma.$transaction(async (tx) => {
       await ensureUserAccounts(tx, newUser.id, 'NGN');
       return newUser;
     });
+
+      // Welcome mail is a best-effort side channel: never awaited, never able to
+      // fail (or delay) a completed registration.
+      void sendEmail({ to: user.email, ...welcomeEmail({ name: user.fullName }) });
 
       return user;
     } catch (err) {
@@ -276,8 +326,10 @@ const user = await prisma.$transaction(async (tx) => {
       throw new Error('Invalid credentials');
     }
 
-    // Verify password BEFORE inspecting suspension status so unauthenticated
-    // callers cannot enumerate banned accounts without knowing credentials.
+    // A ban restricts ACTIVITY, not access. The user must still be able to sign
+    // in to read the reason, reach support and see their balance. Every gated
+    // money/play action is blocked by assertEligibleForMoney instead, which
+    // throws AccountRestrictedError (403).
     const valid = await bcrypt.compare(password, user.passwordHash);
     if (!valid) {
       const failCount = recordLoginFailure(normIdentifier);
@@ -294,11 +346,6 @@ const user = await prisma.$transaction(async (tx) => {
     }
 
     clearLoginFailures(normIdentifier);
-
-    if (user.isBanned) {
-      throw new Error('Account suspended');
-    }
-
     if (fingerprintHash) {
       const existingDevice = await prisma.deviceFingerprint.findFirst({
         where: { userId: user.id, fingerprintHash }
@@ -322,6 +369,67 @@ const user = await prisma.$transaction(async (tx) => {
     }
 
     return this.issueTokens(user.id, { ip, userAgent, deviceInfo });
+  }
+
+  /**
+   * Sign-in via a verified Google ID token.
+   *
+   * Two outcomes, distinguished by `registered`:
+   *  - an account already exists for the Google email -> issue tokens (login)
+   *  - no account -> return the profile so the app can finish registration
+   *    (date of birth + geo evidence are still required by compliance)
+   *
+   * The Google identity is linked onto the existing row so a returning Google
+   * user is recognised by `sub`, not merely by an email a user could change.
+   */
+  static async loginWithGoogle({ idToken, fingerprintHash, fcmToken = null, ip = null, userAgent = null, deviceInfo = null } = {}) {
+    const profile = await verifyGoogleIdToken(idToken);
+
+    const user = await prisma.user.findFirst({
+      where: { email: { equals: profile.email, mode: 'insensitive' } }
+    });
+
+    if (!user) {
+      return {
+        registered: false,
+        profile: { email: profile.email, fullName: profile.name, picture: profile.picture }
+      };
+    }
+
+    // Link the Google identity the first time this account uses it, and mark
+    // the email verified because Google has proven ownership of it. Best-effort:
+    // a sub already owned by another row (P2002) must not block a valid login.
+    const update = {};
+    if (!user.googleId) update.googleId = profile.sub;
+    if (!user.emailVerified) update.emailVerified = true;
+    if (Object.keys(update).length) {
+      try {
+        await prisma.user.update({ where: { id: user.id }, data: update });
+      } catch (err) {
+        if (!(err && err.code === 'P2002')) throw err;
+        logger.warn({ userId: user.id }, 'Google identity already linked to another account; continuing login by email');
+      }
+    }
+
+    if (fingerprintHash) {
+      const existingDevice = await prisma.deviceFingerprint.findFirst({
+        where: { userId: user.id, fingerprintHash }
+      });
+      if (existingDevice) {
+        await prisma.deviceFingerprint.update({
+          where: { id: existingDevice.id },
+          data: { lastSeen: new Date() }
+        });
+      } else {
+        await prisma.deviceFingerprint.create({ data: { userId: user.id, fingerprintHash } });
+      }
+    }
+    if (fcmToken) {
+      await prisma.user.update({ where: { id: user.id }, data: { fcmToken } });
+    }
+
+    const tokens = await this.issueTokens(user.id, { ip, userAgent, deviceInfo });
+    return { registered: true, ...tokens };
   }
 
   static async checkAvailability(type, value) {
@@ -402,16 +510,6 @@ const user = await prisma.$transaction(async (tx) => {
   ) {
     const sessionFamily = family ?? uuidv4();
     const verifiedAt = mfaVerified ? (mfaVerifiedAt ?? Date.now()) : null;
-    const jwtPayload = {
-      userId,
-      sessionFamily,
-      mfaVerified: Boolean(mfaVerified),
-      ...(verifiedAt ? { mfaVerifiedAt: verifiedAt } : {})
-    };
-    const accessToken = jwt.sign(jwtPayload, jwtSecret, {
-      algorithm: 'HS256',
-      expiresIn: ACCESS_TOKEN_EXPIRY
-    });
     const refreshTokenId = uuidv4();
     markSessionFamilyActive(userId, sessionFamily, refreshTokenId);
 
@@ -434,21 +532,33 @@ const user = await prisma.$transaction(async (tx) => {
 
     // Durable session row (reuse-detection spine): only the token hash is
     // stored. Each rotation moves the family forward and revokes the old row.
-    if (prisma) {
-      await prisma.userSession.create({
-        data: {
-          userId,
-          refreshTokenHash: hashRefreshToken(refreshTokenId),
-          family: sessionFamily,
-          lastRotatedAt: new Date(),
-          deviceInfo: storedDeviceInfo,
-          ipAddress: ip ?? undefined,
-          userAgent: userAgent ?? undefined,
-          status: 'ACTIVE',
-          expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000)
-        }
-      });
-    }
+    const session = prisma
+      ? await prisma.userSession.create({
+          data: {
+            userId,
+            refreshTokenHash: hashRefreshToken(refreshTokenId),
+            family: sessionFamily,
+            lastRotatedAt: new Date(),
+            deviceInfo: storedDeviceInfo,
+            ipAddress: ip ?? undefined,
+            userAgent: userAgent ?? undefined,
+            status: 'ACTIVE',
+            expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000)
+          }
+        })
+      : null;
+
+    const jwtPayload = {
+      userId,
+      ...(session?.id ? { sessionId: session.id } : {}),
+      sessionFamily,
+      mfaVerified: Boolean(mfaVerified),
+      ...(verifiedAt ? { mfaVerifiedAt: verifiedAt } : {})
+    };
+    const accessToken = jwt.sign(jwtPayload, jwtSecret, {
+      algorithm: 'HS256',
+      expiresIn: getAccessTokenExpiry()
+    });
 
     return {
       accessToken,
@@ -553,17 +663,17 @@ const user = await prisma.$transaction(async (tx) => {
       usedDbAtomicFallback = true;
     }
 
-    // A banned or deleted account must never mint a fresh access token from a
-    // refresh token, even though the refresh endpoint is not authenticated.
+    // A deleted account must never mint a fresh access token from a refresh
+    // token, even though the refresh endpoint is not authenticated. A BANNED
+    // account deliberately still refreshes: revoking here would silently lock
+    // the user out mid-session and recreate the ban-as-lockout behaviour that
+    // activity gating exists to prevent.
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, isBanned: true }
     });
     if (!user) {
       throw new Error('Invalid or expired refresh token');
-    }
-    if (user.isBanned) {
-      throw new Error('Account suspended');
     }
 
     // Legit rotation: supersede the old row; the next token keeps the family.
@@ -801,6 +911,179 @@ const user = await prisma.$transaction(async (tx) => {
       }
     }
     return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Contact verification, password reset, sessions
+  // -------------------------------------------------------------------------
+
+  // Delivery selection: an explicit caller-provided deliver fn wins (tests).
+  // Otherwise the registered provider (OTP_DELIVERY) serves the code; the
+  // registry handles dev mailbox / discard / production email or fail-closed.
+  static selectDeliver(providers = {}) {
+    const { deliver, mailboxDeliver: boxDeliver } = providers;
+    if (deliver) return deliver;
+    const provider = getDeliveryProvider();
+    return (args) => provider.deliver(args);
+  }
+
+  static async startContactVerification(userId, { channel, destination, dbp = prisma, deliver, generate } = {}) {
+    if (channel !== 'email' && channel !== 'phone') {
+      throw new VerificationChallengeError('Unsupported verification channel', { status: 400, code: 'INVALID_CHANNEL' });
+    }
+    const purpose = channel === 'email' ? 'EMAIL_VERIFY' : 'PHONE_VERIFY';
+    const account = await dbp.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, phone: true }
+    });
+    if (!account) {
+      throw new VerificationChallengeError('User not found', { status: 404, code: 'USER_NOT_FOUND' });
+    }
+    const expected = channel === 'email' ? account.email : account.phone;
+    if (destination && expected && destination.trim().toLowerCase() !== expected.trim().toLowerCase()) {
+      throw new VerificationChallengeError('Destination does not match the account contact', {
+        status: 400,
+        code: 'DESTINATION_MISMATCH'
+      });
+    }
+    if (!expected) {
+      throw new VerificationChallengeError(`No ${channel} on file to verify`, {
+        status: 400,
+        code: 'NO_CONTACT_ON_FILE'
+      });
+    }
+    return createVerificationChallenge(userId, purpose, {
+      dbp,
+      generate,
+      destination: expected,
+      deliver: this.selectDeliver({ deliver })
+    });
+  }
+
+  /**
+   * Confirms a contact-verify challenge and marks the bound contact verified.
+   * Exposes the "OTP_INVALID/OTP_EXPIRED/OTP_ATTEMPTS_EXCEEDED" contract
+   * surface; only EMAIL_VERIFY/PHONE_VERIFY challenges can be confirmed here —
+   * a PASSWORD_RESET code can never verify a contact.
+   */
+  static async confirmContactVerification(userId, { challengeId, code, dbp = prisma, now } = {}) {
+    const { user, challenge } = await verifyVerificationChallenge(challengeId, code, {
+      dbp,
+      now,
+      purposes: CONTACT_VERIFY_PURPOSES
+    });
+    if (user.id !== userId) {
+      throw new VerificationChallengeError('Challenge does not belong to this user', { status: 403, code: 'FORBIDDEN' });
+    }
+    const isEmail = challenge.type === 'EMAIL_VERIFY';
+    await dbp.user.update({
+      where: { id: userId },
+      data: isEmail ? { emailVerified: true } : { phoneVerified: true }
+    });
+    return {
+      verified: true,
+      channel: isEmail ? 'email' : 'phone'
+    };
+  }
+
+  /**
+   * Starts a password reset. Always answers `accepted: true` (no account
+   * enumeration); if an account exists for the identifier a PASSWORD_RESET
+   * challenge is issued and its challengeId returned so the client can complete
+   * the reset. Unknown/banned identifiers (and delivery failures) get an
+   * indistinguishable decoy challengeId that no challenge backs. Consumers must
+   * use a dedicated limiter to stop code spraying.
+   */
+  static async forgotPassword({ identifier, dbp = prisma, deliver, generate } = {}) {
+    const trimmed = identifier.trim();
+    const where = trimmed.includes('@')
+      ? { email: trimmed.toLowerCase() }
+      : { phone: normalizePhone(trimmed) };
+    const account = await dbp.user.findUnique({ where, select: { id: true, isBanned: true } });
+    const maskedContact = maskContact(trimmed);
+    if (account && !account.isBanned) {
+      try {
+        const challenge = await createVerificationChallenge(account.id, RESET_PURPOSE, {
+          dbp,
+          generate,
+          destination: trimmed,
+          deliver: this.selectDeliver({ deliver })
+        });
+        // The reset screen needs the challengeId to complete the flow. Returning
+        // it does NOT weaken anti-enumeration: the unknown-account branch below
+        // returns an identical shape, so responses stay indistinguishable.
+        return { accepted: true, maskedContact, ...challenge };
+      } catch (err) {
+        // Anti-enumeration: the public answer is ALWAYS accepted, even when
+        // delivery is unavailable/failed (a 503 here would reveal which
+        // identifiers are real accounts). The failure surfaces loudly in logs
+        // instead. Verification-path callers still get the fail-closed 503.
+        logger.error({ userId: account.id, identifier: trimmed, error: err.message, name: err.name }, 'Password-reset OTP delivery failed; code not sent');
+      }
+    }
+    // Unknown / banned account, or delivery failed: answer with a decoy that has
+    // the same shape but is never persisted, so /auth/reset-password rejects it.
+    return {
+      accepted: true,
+      maskedContact,
+      challengeId: uuidv4(),
+      expiresInSeconds: OTP_TTL_SECONDS,
+      resendAfterSeconds: RESEND_AFTER_SECONDS
+    };
+  }
+
+  /**
+   * Completes a password reset from a PASSWORD_RESET challenge. Rejects verify
+   * challenges outright (purpose guard). On success every session for the
+   * account is revoked so all refresh tokens are dead.
+   */
+  static async resetPassword({ challengeId, code, newPassword, dbp = prisma, ip = null, userAgent = null, now } = {}) {
+    const { user } = await verifyVerificationChallenge(challengeId, code, {
+      dbp,
+      now,
+      purposes: [RESET_PURPOSE]
+    });
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await dbp.user.update({
+      where: { id: user.id },
+      data: { passwordHash }
+    });
+    const revoked = await this.revokeAllRefreshTokens(user.id);
+    await this.recordSecurityEvent(user.id, 'PASSWORD_CHANGED', { via: 'reset' }, ip, userAgent);
+    // Best-effort security alert; must not fail or delay the completed reset.
+    if (user.email) {
+      void sendEmail({ to: user.email, ...passwordChangedEmail() });
+    }
+    return { reset: true, sessionsRevoked: true };
+  }
+
+  static async listSessions(userId, { currentSessionId = null, dbp = prisma } = {}) {
+    const rows = await dbp.userSession.findMany({
+      where: { userId, status: 'ACTIVE' },
+      orderBy: { lastRotatedAt: 'desc' }
+    });
+    return rows.map((row) => ({
+      sessionId: row.id,
+      deviceName: row.deviceInfo?.model ?? row.deviceInfo?.os ?? 'Unknown device',
+      lastUsedAt: row.lastRotatedAt.toISOString(),
+      current: currentSessionId != null && row.id === currentSessionId
+    }));
+  }
+
+  static async revokeSession(userId, sessionId, { dbp = prisma, ip = null, userAgent = null } = {}) {
+    const session = await dbp.userSession.findUnique({ where: { id: sessionId } });
+    if (!session) {
+      throw new VerificationChallengeError('Session not found', { status: 404, code: 'SESSION_NOT_FOUND' });
+    }
+    if (session.userId !== userId) {
+      throw new VerificationChallengeError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+    }
+    if (session.status !== 'ACTIVE') {
+      return { revoked: true, alreadyRevoked: true };
+    }
+    await dbp.userSession.update({ where: { id: sessionId }, data: { status: 'REVOKED' } });
+    await this.recordSecurityEvent(userId, 'SESSION_REVOKED', { sessionId }, ip, userAgent);
+    return { revoked: true, alreadyRevoked: false };
   }
 
   static async getProfile(userId) {

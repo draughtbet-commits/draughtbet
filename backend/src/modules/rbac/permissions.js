@@ -26,6 +26,7 @@ export const PERMISSIONS = Object.freeze({
   SAFER_PLAY_LIFT: 'safer-play.lift',         // end timeout / self-exclusion
   ROLES_ADMIN: 'roles.admin',                 // grant / revoke roles
   AUDIT_READ: 'audit.read',                   // read the admin audit trail
+  MATCH_EVIDENCE_READ: 'match.evidence.read', // read-only match replay/evidence view
   // Phase 4: Platform Configuration & Governance permissions
   CONFIG_READ: 'config.read',
   CONFIG_PROPOSE_FINANCIAL: 'config.propose.financial',
@@ -78,6 +79,7 @@ export const ROLE_PERMISSIONS = Object.freeze({
   ],
   GAME_OPERATIONS: [
     PERMISSIONS.AUDIT_READ,
+    PERMISSIONS.MATCH_EVIDENCE_READ,
     PERMISSIONS.CONFIG_READ,
     PERMISSIONS.CONFIG_PROPOSE_GAME,
     PERMISSIONS.FLAGS_READ,

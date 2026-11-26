@@ -1,5 +1,5 @@
 import express from 'express';
-import { processDepositWebhook, parseDecimalMajorToMinor } from '../wallet/service.js';
+import { processDepositWebhook, processDepositFailure, parseDecimalMajorToMinor } from '../wallet/service.js';
 import { PaystackGateway } from './PaystackGateway.js';
 import { FlutterwaveGateway } from './FlutterwaveGateway.js';
 import { WithdrawalService } from '../withdrawal/service.js';
@@ -7,6 +7,7 @@ import {
   isWebhookAuthAbuseBlocked,
   recordWebhookInvalidSignature
 } from '../../middleware/rateLimit.js';
+import { recordWebhookReceived, recordWebhookResult } from './webhookEventLog.js';
 import logger from '../../utils/logger.js';
 
 export const webhookRouter = express.Router();
@@ -22,24 +23,18 @@ const withdrawalService = new WithdrawalService({
 // Webhooks must use raw body parsing to verify signatures exactly (bounded to 1mb)
 webhookRouter.use(express.raw({ type: 'application/json', limit: '1mb' }));
 
-// Post-credit events are derived from the DURABLE ledger record returned by
-// the service, never from the raw webhook body, and only fire for a newly
-// applied webhook — a duplicate delivery is acknowledged but emits nothing.
-// The durable DepositIntent COMPLETED transition, ledger mirror, outbox rows
-// (wallet.updated + notification) are all written by the service in the same
-// transaction; the socket push is the outbox drainer's job, never inline here.
-const handleDepositResult = async (res, result) => {
+const handleDepositResult = async (_res, result) => {
   if (result.handled && !result.alreadyApplied) {
-    return res.status(200).send('OK');
+    return { status: 'PROCESSED' };
   }
 
   if (result.alreadyApplied) {
     logger.info('Deposit webhook already applied (duplicate) — acknowledged without re-credit');
-    return res.status(200).send('OK');
+    return { status: 'IGNORED_DUPLICATE' };
   }
 
   logger.warn({ reason: result.reason }, 'Deposit webhook acknowledged without credit');
-  return res.status(200).send('OK');
+  return { status: 'REJECTED', errorCode: result.reason };
 };
 
 const parseWebhookPayload = (rawBody) => {
@@ -60,7 +55,20 @@ const parseWebhookPayload = (rawBody) => {
   }
 };
 
+const respond = (res, outcome) =>
+  res.status(outcome?.status === 'INVALID_SIGNATURE' ? 401 : 200).send('OK');
+
+const finalize = async ({ provider, dedupeKey }, outcome) =>
+  recordWebhookResult({
+    provider,
+    dedupeKey,
+    processingStatus: outcome.status,
+    errorCode: outcome.errorCode
+  });
+
 webhookRouter.post('/paystack', async (req, res) => {
+  let dedupeKey;
+  let providerReference;
   try {
     if (await isWebhookAuthAbuseBlocked(req, 'paystack')) {
       res.set('Retry-After', '60');
@@ -69,6 +77,10 @@ webhookRouter.post('/paystack', async (req, res) => {
 
     const signature = req.headers['x-paystack-signature'];
     const rawBody = req.body; // Buffer because of express.raw
+    const parsed = parseWebhookPayload(rawBody);
+    const previewPayload = parsed.ok ? parsed.payload : null;
+    providerReference = previewPayload?.data?.reference ?? null;
+    const eventType = previewPayload?.event ?? null;
 
     if (!Buffer.isBuffer(rawBody) || !paystackGateway.verifyWebhookSignature(rawBody, signature)) {
       const abuse = await recordWebhookInvalidSignature(req, 'paystack');
@@ -82,6 +94,20 @@ webhookRouter.post('/paystack', async (req, res) => {
         },
         'Invalid Paystack webhook signature'
       );
+      if (Buffer.isBuffer(rawBody) && rawBody.length > 0) {
+        dedupeKey = await recordWebhookReceived({
+          provider: 'PAYSTACK',
+          providerEventId: eventType,
+          providerReference,
+          eventType,
+          signatureValid: false,
+          rawBody
+        });
+        await finalize(
+          { provider: 'PAYSTACK', dedupeKey },
+          { status: 'REJECTED', errorCode: 'INVALID_SIGNATURE' }
+        );
+      }
       if (abuse.blocked) {
         res.set('Retry-After', '60');
         return res.status(429).send('Too many invalid webhook authentication attempts');
@@ -89,12 +115,20 @@ webhookRouter.post('/paystack', async (req, res) => {
       return res.status(401).send('Unauthorized');
     }
 
-    const parsed = parseWebhookPayload(rawBody);
     if (!parsed.ok) {
       logger.warn({ provider: 'paystack', requestId: req.id, reason: parsed.error }, 'Malformed Paystack webhook');
       return res.status(400).send(parsed.error);
     }
     const payload = parsed.payload;
+
+    dedupeKey = await recordWebhookReceived({
+      provider: 'PAYSTACK',
+      providerEventId: eventType,
+      providerReference,
+      eventType,
+      signatureValid: true,
+      rawBody
+    });
 
     if (payload.event === 'charge.success') {
       const data = payload.data;
@@ -102,12 +136,11 @@ webhookRouter.post('/paystack', async (req, res) => {
         return res.status(400).send('Missing webhook data object');
       }
       const reference = data.reference;
-      // Paystack sends the amount in kobo — already our minor units. The
-      // service parses it canonically and compares it against the intent.
       const userId = data.metadata?.userId;
 
       if (!userId) {
         logger.error({ reference, requestId: req.id }, 'Paystack webhook payload missing userId in metadata');
+        await finalize({ provider: 'PAYSTACK', dedupeKey }, { status: 'REJECTED', errorCode: 'MISSING_USER_ID' });
         return res.status(400).send('Missing userId in metadata');
       }
 
@@ -119,32 +152,62 @@ webhookRouter.post('/paystack', async (req, res) => {
         userId
       });
 
-      await handleDepositResult(res, result);
-      return;
+      const outcome = await handleDepositResult(res, result, userId);
+      await finalize({ provider: 'PAYSTACK', dedupeKey }, outcome);
+      return respond(res, outcome);
+    }
+
+    if (payload.event === 'charge.failed') {
+      const data = payload.data;
+      const failure = await processDepositFailure({
+        reference: data?.reference,
+        gateway: 'PAYSTACK',
+        userId: data?.metadata?.userId ?? null
+      });
+      const outcome = failure.handled
+        ? { status: 'PROCESSED' }
+        : failure.alreadyApplied
+          ? { status: 'IGNORED_DUPLICATE' }
+          : { status: 'REJECTED', errorCode: failure.reason };
+      await finalize({ provider: 'PAYSTACK', dedupeKey }, outcome);
+      return respond(res, outcome);
     }
 
     if (payload.event.startsWith('transfer.')) {
       if (!payload.data || typeof payload.data !== 'object') {
         return res.status(400).send('Missing transfer data object');
       }
-      // Payout transfer events. Only a PROCESSING withdrawal transitions; a
-      // duplicated terminal callback is acknowledged without any money move.
-      await withdrawalService.handlePayoutCallback({
+      const payoutResult = await withdrawalService.handlePayoutCallback({
         gateway: 'PAYSTACK',
         eventType: payload.event,
         data: payload.data
       });
-      return res.status(200).send('OK');
+      const outcome = payoutResult?.replayed
+        ? { status: 'IGNORED_DUPLICATE' }
+        : payoutResult?.handled
+          ? { status: 'PROCESSED' }
+          : { status: 'REJECTED', errorCode: payoutResult?.reason ?? 'UNHANDLED_PAYOUT_EVENT' };
+      await finalize({ provider: 'PAYSTACK', dedupeKey }, outcome);
+      return respond(res, outcome);
     }
 
-    res.status(200).send('OK');
+    await finalize({ provider: 'PAYSTACK', dedupeKey }, { status: 'PROCESSED' });
+    respond(res, { status: 'PROCESSED' });
   } catch (error) {
     logger.error({ error, requestId: req.id }, 'Paystack webhook error');
+    await recordWebhookResult({
+      provider: 'PAYSTACK',
+      dedupeKey,
+      processingStatus: 'FAILED',
+      errorCode: 'INTERNAL_ERROR'
+    });
     res.status(500).send('Internal Server Error');
   }
 });
 
 webhookRouter.post('/flutterwave', async (req, res) => {
+  let dedupeKey;
+  let providerReference;
   try {
     if (await isWebhookAuthAbuseBlocked(req, 'flutterwave')) {
       res.set('Retry-After', '60');
@@ -153,6 +216,10 @@ webhookRouter.post('/flutterwave', async (req, res) => {
 
     const signature = req.headers['verif-hash'];
     const rawBody = req.body;
+    const parsed = parseWebhookPayload(rawBody);
+    const previewPayload = parsed.ok ? parsed.payload : null;
+    providerReference = previewPayload?.data?.tx_ref ?? null;
+    const eventType = previewPayload?.event ?? null;
 
     if (!Buffer.isBuffer(rawBody) || !flutterwaveGateway.verifyWebhookSignature(rawBody, signature)) {
       const abuse = await recordWebhookInvalidSignature(req, 'flutterwave');
@@ -166,6 +233,20 @@ webhookRouter.post('/flutterwave', async (req, res) => {
         },
         'Invalid Flutterwave webhook signature'
       );
+      if (Buffer.isBuffer(rawBody) && rawBody.length > 0) {
+        dedupeKey = await recordWebhookReceived({
+          provider: 'FLUTTERWAVE',
+          providerEventId: eventType,
+          providerReference,
+          eventType,
+          signatureValid: false,
+          rawBody
+        });
+        await finalize(
+          { provider: 'FLUTTERWAVE', dedupeKey },
+          { status: 'REJECTED', errorCode: 'INVALID_SIGNATURE' }
+        );
+      }
       if (abuse.blocked) {
         res.set('Retry-After', '60');
         return res.status(429).send('Too many invalid webhook authentication attempts');
@@ -173,12 +254,20 @@ webhookRouter.post('/flutterwave', async (req, res) => {
       return res.status(401).send('Unauthorized');
     }
 
-    const parsed = parseWebhookPayload(rawBody);
     if (!parsed.ok) {
       logger.warn({ provider: 'flutterwave', requestId: req.id, reason: parsed.error }, 'Malformed Flutterwave webhook');
       return res.status(400).send(parsed.error);
     }
     const payload = parsed.payload;
+
+    dedupeKey = await recordWebhookReceived({
+      provider: 'FLUTTERWAVE',
+      providerEventId: eventType,
+      providerReference,
+      eventType,
+      signatureValid: true,
+      rawBody
+    });
 
     if (payload.event === 'charge.completed') {
       const data = payload.data;
@@ -187,14 +276,12 @@ webhookRouter.post('/flutterwave', async (req, res) => {
       }
       if (data.status === 'successful') {
         const reference = data.tx_ref;
-        // Flutterwave sends amount in major units; convert to minor units with
-        // exact string math — never Number() * 100 (FP drift). If the value is
-        // malformed the intent amount comparison rejects the event anyway.
         const amountMinorUnits = parseDecimalMajorToMinor(data.amount);
         const userId = data.meta?.userId;
 
         if (!userId) {
           logger.error({ reference, requestId: req.id }, 'Flutterwave webhook payload missing userId in meta');
+          await finalize({ provider: 'FLUTTERWAVE', dedupeKey }, { status: 'REJECTED', errorCode: 'MISSING_USER_ID' });
           return res.status(400).send('Missing userId in meta');
         }
 
@@ -206,8 +293,24 @@ webhookRouter.post('/flutterwave', async (req, res) => {
           userId
         });
 
-        await handleDepositResult(res, result);
-        return;
+        const outcome = await handleDepositResult(res, result, userId);
+        await finalize({ provider: 'FLUTTERWAVE', dedupeKey }, outcome);
+        return respond(res, outcome);
+      }
+
+      if (data.status === 'failed') {
+        const failure = await processDepositFailure({
+          reference: data.tx_ref,
+          gateway: 'FLUTTERWAVE',
+          userId: data.meta?.userId ?? null
+        });
+        const outcome = failure.handled
+          ? { status: 'PROCESSED' }
+          : failure.alreadyApplied
+            ? { status: 'IGNORED_DUPLICATE' }
+            : { status: 'REJECTED', errorCode: failure.reason };
+        await finalize({ provider: 'FLUTTERWAVE', dedupeKey }, outcome);
+        return respond(res, outcome);
       }
     }
 
@@ -215,17 +318,32 @@ webhookRouter.post('/flutterwave', async (req, res) => {
       if (!payload.data || typeof payload.data !== 'object') {
         return res.status(400).send('Missing transfer data object');
       }
-      await withdrawalService.handlePayoutCallback({
+      const payoutResult = await withdrawalService.handlePayoutCallback({
         gateway: 'FLUTTERWAVE',
         eventType: payload.event,
         data: payload.data
       });
-      return res.status(200).send('OK');
+      const outcome = payoutResult?.replayed
+        ? { status: 'IGNORED_DUPLICATE' }
+        : payoutResult?.handled
+          ? { status: 'PROCESSED' }
+          : { status: 'REJECTED', errorCode: payoutResult?.reason ?? 'UNHANDLED_PAYOUT_EVENT' };
+      await finalize({ provider: 'FLUTTERWAVE', dedupeKey }, outcome);
+      return respond(res, outcome);
     }
 
-    res.status(200).send('OK');
+    await finalize({ provider: 'FLUTTERWAVE', dedupeKey }, { status: 'PROCESSED' });
+    respond(res, { status: 'PROCESSED' });
   } catch (error) {
     logger.error({ error, requestId: req.id }, 'Flutterwave webhook error');
+    await recordWebhookResult({
+      provider: 'FLUTTERWAVE',
+      dedupeKey,
+      processingStatus: 'FAILED',
+      errorCode: 'INTERNAL_ERROR'
+    });
     res.status(500).send('Internal Server Error');
   }
 });
+
+export default webhookRouter;

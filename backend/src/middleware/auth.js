@@ -41,11 +41,12 @@ export const requireAuth = async (req, res, next) => {
         isAdmin: true
       }
     });
-    if (!user || user.isBanned) {
+    if (!user) {
       return res.status(401).json({ error: 'Invalid or expired token' });
     }
 
     req.user = user;
+    req.sessionId = payload.sessionId ?? null;
     req.authTransport = bearerToken ? 'bearer' : 'cookie';
     req.auth = {
       userId: payload.userId,

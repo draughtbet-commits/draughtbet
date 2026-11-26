@@ -409,6 +409,10 @@ export class AdminService {
         devices: {
           take: 5,
           orderBy: { lastSeen: 'desc' }
+        },
+        adminRoleAssignments: {
+          include: { role: true },
+          orderBy: { assignedAt: 'asc' }
         }
       }
     });
@@ -417,36 +421,42 @@ export class AdminService {
       throw new UserNotFoundError();
     }
 
-    const recentMatches = await dbp.match.findMany({
-      where: {
-        OR: [{ playerLightId: userId }, { playerDarkId: userId }]
-      },
-      take: 10,
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        tier: true,
-        stakeMinorUnits: true,
-        status: true,
-        winnerId: true,
-        endReason: true,
-        createdAt: true,
-        endedAt: true,
-        playerLightId: true,
-        playerDarkId: true
-      }
-    });
+    const recentMatches =
+      (typeof dbp.match?.findMany === 'function'
+        ? await dbp.match.findMany({
+            where: {
+              OR: [{ playerLightId: userId }, { playerDarkId: userId }]
+            },
+            take: 10,
+            orderBy: { createdAt: 'desc' },
+            select: {
+              id: true,
+              tier: true,
+              stakeMinorUnits: true,
+              status: true,
+              winnerId: true,
+              endReason: true,
+              createdAt: true,
+              endedAt: true,
+              playerLightId: true,
+              playerDarkId: true
+            }
+          })
+        : []) || [];
 
-    const auditLogs = await dbp.adminAuditLog.findMany({
-      where: {
-        OR: [
-          { targetType: 'user', targetId: userId },
-          { targetId: userId }
-        ]
-      },
-      take: 10,
-      orderBy: { createdAt: 'desc' }
-    });
+    const auditLogs =
+      (typeof dbp.adminAuditLog?.findMany === 'function'
+        ? await dbp.adminAuditLog.findMany({
+            where: {
+              OR: [
+                { targetType: 'user', targetId: userId },
+                { targetId: userId }
+              ]
+            },
+            take: 10,
+            orderBy: { createdAt: 'desc' }
+          })
+        : []) || [];
 
     const canAccessFinancials = adminRoles.some(
       (role) =>
@@ -513,18 +523,28 @@ export class AdminService {
 
     const allowUnmasked = canViewUnmaskedPii(adminRoles);
     const sanitizedUser = maskUserPii(user, allowUnmasked);
+    const roles = Array.isArray(user.adminRoleAssignments)
+      ? user.adminRoleAssignments.map((a) => a.role?.name).filter(Boolean)
+      : [];
+    const verificationStatus = user.verificationCases?.[0]?.status ?? user.kycStatus ?? 'NONE';
+
+    const userPayload = {
+      ...sanitizedUser,
+      adminRoleAssignments: undefined,
+      roles,
+      verificationStatus,
+      saferPlayProfile: serializeSaferPlayProfile(user.saferPlayProfile),
+      matches: recentMatches.map((m) => ({
+        ...m,
+        stakeMinorUnits: m.stakeMinorUnits.toString()
+      })),
+      adminHistory: auditLogs,
+      financials
+    };
 
     return {
-      user: {
-        ...sanitizedUser,
-        saferPlayProfile: serializeSaferPlayProfile(user.saferPlayProfile),
-        matches: recentMatches.map((m) => ({
-          ...m,
-          stakeMinorUnits: m.stakeMinorUnits.toString()
-        })),
-        adminHistory: auditLogs,
-        financials
-      }
+      ...userPayload,
+      user: userPayload
     };
   }
 

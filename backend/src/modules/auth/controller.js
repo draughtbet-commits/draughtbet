@@ -2,9 +2,10 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { AuthService } from './service.js';
+import { isVerificationChallengeError } from './verificationChallengeService.js';
 import { GeoService } from '../../services/geoService.js';
 import { requireAuth } from '../../middleware/auth.js';
-import { authRateLimiter, checkRateLimiter } from '../../middleware/rateLimit.js';
+import { authRateLimiter, checkRateLimiter, verificationRateLimiter } from '../../middleware/rateLimit.js';
 import { requireAppVersion } from '../../middleware/appVersion.js';
 import { getIO } from '../../sockets/index.js';
 import { AdminMfaService } from '../mfa/service.js';
@@ -34,7 +35,11 @@ const registerSchema = z.object({
     .min(8)
     .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
     .regex(/[a-z]/, 'Password must contain at least one lowercase letter')
-    .regex(/[0-9]/, 'Password must contain at least one digit'),
+    .regex(/[0-9]/, 'Password must contain at least one digit')
+    .optional(),
+  // Present only for Google sign-up, where the verified token replaces the
+  // password. The refine below requires one or the other.
+  googleIdToken: z.string().min(10).optional(),
   dateOfBirth: z.string().refine((val) => {
     const dob = new Date(val);
     const today = new Date();
@@ -53,7 +58,19 @@ const registerSchema = z.object({
     os: z.string().optional(),
     appVersion: z.string().optional()
   }).optional()
-}).refine((d) => d.email || d.phone, { message: 'Email or phone is required' });
+}).refine((d) => d.email || d.phone, { message: 'Email or phone is required' })
+  .refine((d) => d.googleIdToken || d.password, { message: 'Password is required', path: ['password'] });
+
+const googleLoginSchema = z.object({
+  idToken: z.string().min(10),
+  fingerprintHash: z.string().optional(),
+  fcmToken: z.string().optional(),
+  deviceInfo: z.object({
+    model: z.string().optional(),
+    os: z.string().optional(),
+    appVersion: z.string().optional()
+  }).optional()
+});
 
 const loginSchema = z.object({
   email: z.string().email().optional(),
@@ -84,6 +101,30 @@ authRouter.get('/csrf', (_req, res) => {
   res.json({ csrfToken });
 });
 
+const verifyStartSchema = z.object({
+  channel: z.enum(['email', 'phone']),
+  destination: z.string().trim().min(1).optional()
+});
+
+const verifyConfirmSchema = z.object({
+  challengeId: z.string().trim().min(1),
+  code: z.string().regex(/^\d{6}$/, 'Code must be exactly 6 digits')
+});
+
+const forgotPasswordSchema = z.object({
+  identifier: z.string().trim().min(3)
+});
+
+const resetPasswordSchema = z.object({
+  challengeId: z.string().trim().min(1),
+  code: z.string().regex(/^\d{6}$/, 'Code must be exactly 6 digits'),
+  newPassword: z.string()
+    .min(8)
+    .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
+    .regex(/[a-z]/, 'Password must contain at least one lowercase letter')
+    .regex(/[0-9]/, 'Password must contain at least one digit')
+});
+
 authRouter.post('/register', authRateLimiter, requireAppVersion, async (req, res, next) => {
   try {
     const data = registerSchema.parse(req.body);
@@ -97,7 +138,8 @@ authRouter.post('/register', authRateLimiter, requireAppVersion, async (req, res
       dateOfBirth: data.dateOfBirth,
       fingerprintHash: data.fingerprintHash,
       countryCode: data.countryCode,
-      geoBinding: data.geoBinding
+      geoBinding: data.geoBinding,
+      googleIdToken: data.googleIdToken
     });
     // Auto-login: issue tokens in the same call so the app can skip the
     // separate sign-in step after account creation.
@@ -120,7 +162,39 @@ authRouter.post('/register', authRateLimiter, requireAppVersion, async (req, res
     if (err.message === 'Account already exists') {
       return res.status(409).json({ error: 'An account with this email, phone or username already exists' });
     }
+    if (err.message === 'Google email mismatch') {
+      return res.status(400).json({ error: 'The Google account email does not match the email provided' });
+    }
+    if (err.name === 'GoogleAuthError') {
+      return res.status(err.status || 401).json({ error: err.message, code: err.code });
+    }
     // Let global error handler log unexpected errors securely
+    next(err);
+  }
+});
+
+// Sign-in with a Google ID token. An existing account logs in and receives
+// tokens; an unknown email gets `registered: false` plus the profile so the
+// client can finish registration (which still enforces date of birth + geo).
+authRouter.post('/google', authRateLimiter, requireAppVersion, async (req, res, next) => {
+  try {
+    const data = googleLoginSchema.parse(req.body);
+    const result = await AuthService.loginWithGoogle({
+      idToken: data.idToken,
+      fingerprintHash: data.fingerprintHash,
+      fcmToken: data.fcmToken,
+      ip: req.ip,
+      userAgent: req.get('user-agent'),
+      deviceInfo: data.deviceInfo
+    });
+    res.json(result);
+  } catch (err) {
+    if (err && err.name === 'ZodError') {
+      return res.status(400).json({ errors: err.errors || err.issues });
+    }
+    if (err.name === 'GoogleAuthError') {
+      return res.status(err.status || 401).json({ error: err.message, code: err.code });
+    }
     next(err);
   }
 });
@@ -183,7 +257,9 @@ authRouter.post('/login', authRateLimiter, requireAppVersion, async (req, res, n
     if (err.name === 'LoginLockedError' || err.statusCode === 429) {
       return res.status(429).json({ error: err.message });
     }
-    // Return a generic 401 for bad credentials / banned users
+    // Return a generic 401 for bad credentials. A banned account is NOT rejected
+    // here — it authenticates normally and is blocked per-action by the
+    // eligibility gate (and on admin routes by the admin ban check).
     if (err.message === 'Invalid credentials' || err.message === 'Account suspended') {
       return res.status(401).json({ error: err.message });
     }
@@ -303,6 +379,78 @@ authRouter.post('/logout', requireAuth, async (req, res, next) => {
     }
     res.json({ message: 'Logged out successfully' });
   } catch (err) {
+    next(err);
+  }
+});
+
+// Contact verification (contract §3: /auth/verify/start + /auth/verify/confirm)
+authRouter.post('/verify/start', requireAuth, verificationRateLimiter, async (req, res, next) => {
+  try {
+    const data = verifyStartSchema.parse(req.body);
+    const result = await AuthService.startContactVerification(req.user.id, {
+      channel: data.channel,
+      destination: data.destination
+    });
+    res.json({ data: result });
+  } catch (err) {
+    if (isVerificationChallengeError(err)) {
+      return res.status(err.status ?? 400).json({ error: { code: err.code, message: err.message, ...(err.resendAfterSeconds ? { resendAfterSeconds: err.resendAfterSeconds } : {}) } });
+    }
+    if (err && err.name === 'ZodError') {
+      return res.status(400).json({ errors: err.errors || err.issues });
+    }
+    next(err);
+  }
+});
+
+authRouter.post('/verify/confirm', requireAuth, verificationRateLimiter, async (req, res, next) => {
+  try {
+    const data = verifyConfirmSchema.parse(req.body);
+    const result = await AuthService.confirmContactVerification(req.user.id, { challengeId: data.challengeId, code: data.code });
+    res.json({ data: result });
+  } catch (err) {
+    if (isVerificationChallengeError(err)) {
+      return res.status(err.status ?? 400).json({ error: { code: err.code, message: err.message } });
+    }
+    if (err && err.name === 'ZodError') {
+      return res.status(400).json({ errors: err.errors || err.issues });
+    }
+    next(err);
+  }
+});
+
+// Password recovery (contract §3: /auth/forgot-password + /auth/reset-password)
+authRouter.post('/forgot-password', checkRateLimiter, async (req, res, next) => {
+  try {
+    const data = forgotPasswordSchema.parse(req.body);
+    const result = await AuthService.forgotPassword({ identifier: data.identifier });
+    res.json({ data: result });
+  } catch (err) {
+    if (err && err.name === 'ZodError') {
+      return res.status(400).json({ errors: err.errors || err.issues });
+    }
+    next(err);
+  }
+});
+
+authRouter.post('/reset-password', authRateLimiter, async (req, res, next) => {
+  try {
+    const data = resetPasswordSchema.parse(req.body);
+    const result = await AuthService.resetPassword({
+      challengeId: data.challengeId,
+      code: data.code,
+      newPassword: data.newPassword,
+      ip: req.ip,
+      userAgent: req.get('user-agent')
+    });
+    res.json({ data: result });
+  } catch (err) {
+    if (isVerificationChallengeError(err)) {
+      return res.status(err.status ?? 400).json({ error: { code: err.code, message: err.message } });
+    }
+    if (err && err.name === 'ZodError') {
+      return res.status(400).json({ errors: err.errors || err.issues });
+    }
     next(err);
   }
 });
