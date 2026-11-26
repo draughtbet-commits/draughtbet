@@ -9,6 +9,7 @@ import {
   OutsiderSettlementError,
   InvalidSettlementError
 } from '../modules/settlement/service.js';
+import { FREE_PLAY_MODE } from '../modules/v2/freePlayService.js';
 
 export { OutsiderSettlementError, InvalidSettlementError } from '../modules/settlement/service.js';
 
@@ -49,9 +50,45 @@ const deleteActiveMatchPointer = async (userId, matchId) => {
 // ─────────────────────────────────────────────────────────────
 
 /**
- * Cleans up Redis keys and emits socket events after a win settlement.
+ * Cleans up Redis keys and emits terminal + settlement events after a win
+ * settlement. Legacy `match_ended` stays for the ported Flutter client; the
+ * V2 `match.finished` (terminal outcome) and `settlement.completed` (receipt
+ * reference) are the contract signals (socket contract v1 lines 28-30).
  */
-async function notifyAndCleanupWin(matchId, winnerId, playerLightId, playerDarkId, payout, reason) {
+const TIER_RANK = { AMATEUR: 0, MASTER: 1, PRO: 2 };
+
+// Best-effort rating summaries for the terminal event. The receipt endpoint is
+// the authoritative read; this just lets the live result screen show the delta
+// without waiting for a refetch.
+async function loadRatingSummaries(matchId) {
+  try {
+    const events = await prisma.ratingEvent.findMany({
+      where: { matchId },
+      orderBy: { createdAt: 'asc' }
+    });
+    return events.map((e) => ({
+      userId: e.userId,
+      result: e.result,
+      previousRating: e.ratingBefore,
+      newRating: e.ratingAfter,
+      ratingDelta: e.delta,
+      previousRank: e.previousRank,
+      newRank: e.newRank,
+      isRankUp: TIER_RANK[e.newRank] > TIER_RANK[e.previousRank],
+      isRankDown: TIER_RANK[e.newRank] < TIER_RANK[e.previousRank],
+      rated: e.rated
+    }));
+  } catch (e) {
+    logger.warn({ e, matchId }, 'loadRatingSummaries failed');
+    return [];
+  }
+}
+
+async function notifyAndCleanupWin(matchId, winnerId, playerLightId, playerDarkId, payout, reason, mode = 'RANKED') {
+  // Capture the terminal projection version before it is deleted; the outcome
+  // event carries it so a client can reconcile its local state.
+  const stateVersion = await readStateVersion(matchId);
+  const ratings = await loadRatingSummaries(matchId);
   // Each operation is fault-isolated — one failure doesn't prevent the rest
   try { await redis.del(`match:${matchId}`); } catch (e) { logger.warn({ e, matchId }, 'Redis del match key failed'); }
   await deleteActiveMatchPointer(playerLightId, matchId);
@@ -62,17 +99,33 @@ async function notifyAndCleanupWin(matchId, winnerId, playerLightId, playerDarkI
     io.to(`match:${matchId}`).emit('match_ended', {
       winnerId,
       reason,
-      payout: payout.toString()
+      payout: payout.toString(),
+      mode
+    });
+    io.to(`match:${matchId}`).emit('match.finished', {
+      matchId,
+      result: 'WIN',
+      terminalReason: reason,
+      stateVersion,
+      settlementStatus: 'settled',
+      winnerId,
+      ratings,
+      mode
     });
   } catch (e) {
     logger.warn({ e, matchId }, 'Socket emit after settlement failed');
   }
+
+  await emitSettlementCompleted(matchId);
 }
 
 /**
- * Cleans up Redis keys and emits socket events after a draw settlement.
+ * Cleans up Redis keys and emits terminal + settlement events after a draw
+ * settlement.
  */
-async function notifyAndCleanupDraw(matchId, playerLightId, playerDarkId, refundAmount, reason) {
+async function notifyAndCleanupDraw(matchId, playerLightId, playerDarkId, refundAmount, reason, mode = 'RANKED') {
+  const stateVersion = await readStateVersion(matchId);
+  const ratings = await loadRatingSummaries(matchId);
   try { await redis.del(`match:${matchId}`); } catch (e) { logger.warn({ e, matchId }, 'Redis del match key failed'); }
   await deleteActiveMatchPointer(playerLightId, matchId);
   await deleteActiveMatchPointer(playerDarkId, matchId);
@@ -82,12 +135,57 @@ async function notifyAndCleanupDraw(matchId, playerLightId, playerDarkId, refund
     io.to(`match:${matchId}`).emit('match_ended', {
       winnerId: null,
       reason,
-      payout: refundAmount.toString()
+      payout: refundAmount.toString(),
+      mode
+    });
+    io.to(`match:${matchId}`).emit('match.finished', {
+      matchId,
+      result: 'DRAW',
+      terminalReason: reason,
+      stateVersion,
+      settlementStatus: 'settled',
+      winnerId: null,
+      ratings,
+      mode
     });
   } catch (e) {
     logger.warn({ e, matchId }, 'Socket emit after draw settlement failed');
   }
+
+  await emitSettlementCompleted(matchId);
 }
+
+// Reads the terminal Redis version before cleanup deletes the key, falling back
+// to null (best-effort — the field is only informational on the terminal event).
+const readStateVersion = async (matchId) => {
+  try {
+    const version = await redis.hget(`match:${matchId}`, 'version');
+    const parsed = Number(version);
+    return Number.isFinite(parsed) ? parsed : null;
+  } catch (e) {
+    logger.warn({ e, matchId }, 'Terminal state version read failed');
+    return null;
+  }
+};
+
+// Emits settlement.completed {matchId, receiptId} after the ledger commit (this
+// layer runs post-commit). The receipt reference is read best-effort; a missing
+// receipt means the push is skipped rather than failing the settlement.
+const emitSettlementCompleted = async (matchId) => {
+  try {
+    const receipt = await prisma.matchReceipt.findFirst({
+      where: { matchId },
+      select: { id: true }
+    });
+    if (!receipt) return;
+    getIO().to(`match:${matchId}`).emit('settlement.completed', {
+      matchId,
+      receiptId: receipt.id
+    });
+  } catch (e) {
+    logger.warn({ e, matchId }, 'settlement.completed receipt lookup failed');
+  }
+};
 
 // ─────────────────────────────────────────────────────────────
 // Standalone cleanup from DB state (used when the idempotency
@@ -109,6 +207,7 @@ async function runCleanupFromDbForWin(matchId) {
     where: { id: matchId },
     select: {
       status: true,
+      mode: true,
       playerLightId: true,
       playerDarkId: true,
       winnerId: true,
@@ -116,12 +215,42 @@ async function runCleanupFromDbForWin(matchId) {
     }
   });
 
-  if (!match || match.status !== 'SETTLED') return;
+  if (!match) return;
+
+  // A free-play match has no money to settle: it finishes as COMPLETED and the
+  // match row itself is the whole outcome (no settlement record exists).
+  if (match.mode === FREE_PLAY_MODE) {
+    if (match.status !== 'COMPLETED') return;
+    const winnerId = match.winnerId;
+    if (!winnerId) {
+      await runCleanupFromDbForDraw(matchId);
+      return;
+    }
+    await notifyAndCleanupWin(
+      matchId,
+      winnerId,
+      match.playerLightId,
+      match.playerDarkId,
+      0n,
+      match.endReason ?? 'NO_LEGAL_MOVES',
+      FREE_PLAY_MODE
+    );
+    return;
+  }
+
+  if (match.status !== 'SETTLED') return;
 
   const record = await readSettlementOrLegacyPayout(matchId);
   if (!record) return;
   const winnerId = record.winnerId ?? match.winnerId;
-  if (!winnerId) return;
+  if (!winnerId) {
+    // A terminal record without a winner (draw / both disconnected) can still
+    // arrive through the win retry path when that path is the one holding the
+    // idempotency gate. Delegate to the draw cleanup so the live Redis
+    // projection is always released rather than left to be re-forfeited.
+    await runCleanupFromDbForDraw(matchId);
+    return;
+  }
 
   await notifyAndCleanupWin(
     matchId,
@@ -138,13 +267,29 @@ async function runCleanupFromDbForDraw(matchId) {
     where: { id: matchId },
     select: {
       status: true,
+      mode: true,
       stakeMinorUnits: true,
       playerLightId: true,
       playerDarkId: true,
       endReason: true
     }
   });
-  if (!match || match.status !== 'SETTLED') return;
+  if (!match) return;
+
+  if (match.mode === FREE_PLAY_MODE) {
+    if (match.status !== 'COMPLETED') return;
+    await notifyAndCleanupDraw(
+      matchId,
+      match.playerLightId,
+      match.playerDarkId,
+      0n,
+      match.endReason ?? 'DRAW',
+      FREE_PLAY_MODE
+    );
+    return;
+  }
+
+  if (match.status !== 'SETTLED') return;
 
   await notifyAndCleanupDraw(matchId, match.playerLightId, match.playerDarkId, match.stakeMinorUnits, match.endReason);
 }
@@ -176,7 +321,7 @@ export async function settleGame(matchId, winnerId, loserId, reason) {
     await notifyAndCleanupWin(
       matchId, winnerId,
       result.match.playerLightId, result.match.playerDarkId,
-      result.payout, reason
+      result.payout, reason, result.match.mode
     );
   } else {
     // Idempotency gate fired: DB already settled, cleanup may not have run.
@@ -196,7 +341,7 @@ export async function settleGameDraw(matchId, reason) {
     await notifyAndCleanupDraw(
       matchId,
       result.match.playerLightId, result.match.playerDarkId,
-      result.match.stakeMinorUnits, reason
+      result.match.stakeMinorUnits, reason, result.match.mode
     );
   } else {
     await runCleanupFromDbForDraw(matchId);

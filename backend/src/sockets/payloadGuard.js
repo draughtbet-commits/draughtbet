@@ -54,12 +54,64 @@ export const matchIdPayloadSchema = z.strictObject({
   matchId
 });
 
+// Client action id (V2 player.ready / draw protocol). Same alphabet/limits as
+// the idempotency keys so a client can use one generator for both.
+const actionId = z.string().min(8).max(64).regex(/^[A-Za-z0-9_-]+$/);
+const drawOfferId = z.string().min(8).max(80).regex(/^[A-Za-z0-9_-]+$/);
+
+// V2 player.ready. `expectedStateVersion` is optional on the wire so a client
+// can signal readiness without a known version, but is normally present.
+export const readySchema = z.strictObject({
+  matchId,
+  actionId
+});
+
+// Resign carries the standard V2 action envelope on `match.resign`, while the
+// legacy `resign` alias sends only `{ matchId }`. Both route to the same
+// handler, so the envelope is optional here — the handler ignores both extra
+// fields today, but a strict `matchIdPayloadSchema` would reject the V2 client
+// outright as an unknown key and leave the caller's resign silently unanswered.
+export const resignSchema = z.strictObject({
+  matchId,
+  actionId: actionId.optional(),
+  expectedStateVersion: z.number().int().min(0).optional()
+});
+
+// V2 draw protocol. `expectedStateVersion` mirrors move.submit: optional on the
+// wire, validated against the authoritative version when present.
+export const drawOfferSchema = z.strictObject({
+  matchId,
+  actionId,
+  expectedStateVersion: z.number().int().min(0).optional()
+});
+
+export const drawRespondSchema = z.strictObject({
+  matchId,
+  actionId,
+  offerId: drawOfferId,
+  response: z.enum(['accept', 'decline'])
+});
+
 // Clock sync carries the client's own send timestamp only so it can measure
 // round-trip time; the server time in the reply is always authoritative.
 export const clockSyncSchema = z.strictObject({
   matchId,
   clientSentAt: z.number().int().min(0).optional()
 });
+
+// V2 in-match chat. Real-time only (never persisted): the server fans the text
+// out to the match room and drops it. The length is capped well below the
+// transport budget so one message can never approach `maxHttpBufferSize`, and
+// `.trim()` collapses whitespace-only text to an empty string, which `min(1)`
+// then rejects rather than broadcasting a blank bubble.
+export const MAX_CHAT_TEXT_LENGTH = 500;
+
+export const chatSendSchema = z.strictObject({
+  matchId,
+  actionId,
+  text: z.string().trim().min(1).max(MAX_CHAT_TEXT_LENGTH)
+});
+
 
 export const payloadTooLarge = (payload) => {
   if (payload === null || payload === undefined) return false;
@@ -90,7 +142,32 @@ export const validateMatchIdPayload = (payload) => {
   return parse(matchIdPayloadSchema, payload);
 };
 
+export const validateReady = (payload) => {
+  if (payloadTooLarge(payload)) return { ok: false };
+  return parse(readySchema, payload);
+};
+
+export const validateResign = (payload) => {
+  if (payloadTooLarge(payload)) return { ok: false };
+  return parse(resignSchema, payload);
+};
+
+export const validateDrawOffer = (payload) => {
+  if (payloadTooLarge(payload)) return { ok: false };
+  return parse(drawOfferSchema, payload);
+};
+
+export const validateDrawRespond = (payload) => {
+  if (payloadTooLarge(payload)) return { ok: false };
+  return parse(drawRespondSchema, payload);
+};
+
 export const validateClockSync = (payload) => {
   if (payloadTooLarge(payload)) return { ok: false };
   return parse(clockSyncSchema, payload);
+};
+
+export const validateChatSend = (payload) => {
+  if (payloadTooLarge(payload)) return { ok: false };
+  return parse(chatSendSchema, payload);
 };

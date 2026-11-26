@@ -13,6 +13,11 @@ let isSweeping = false;
 
 const DEPOSIT_CREDIT_KEY = (reference) => `deposit:credit:${reference}`;
 
+// The credit posting is identified by its idempotency key, not its enum value —
+// the enum value changed to the contract name (DEPOSIT_CONFIRMED) while legacy
+// rows keep DEPOSIT_CREDIT until the remap migration runs. Either is valid.
+const DEPOSIT_CREDIT_TYPES = new Set(['DEPOSIT_CREDIT', 'DEPOSIT_CONFIRMED']);
+
 /**
  * Reconciliation sweep for deposits.
  *
@@ -63,7 +68,7 @@ export const reconcileDeposits = async () => {
           where: { idempotencyKey: DEPOSIT_CREDIT_KEY(intent.reference) },
           include: { entries: true }
         });
-        if (!ledger || ledger.type !== 'DEPOSIT_CREDIT') {
+        if (!ledger || !DEPOSIT_CREDIT_TYPES.has(ledger.type)) {
           anomalies.push({
             intentId: intent.id,
             check: 'ledgerPostingMissing',
@@ -105,6 +110,30 @@ export const reconcileDeposits = async () => {
 
     for (const anomaly of anomalies) {
       logger.error({ anomaly }, 'CRITICAL deposit reconciliation anomaly — manual review required');
+    }
+
+    // Anomalies get typed ReconciliationIssue rows on a FAILED run, so the
+    // operator queue can query them; a clean sweep writes nothing.
+    if (anomalies.length > 0) {
+      const run = await prisma.financialReconciliationRun.create({
+        data: {
+          status: 'FAILED',
+          discrepancies: anomalies.map((a) => `${a.check}: ${a.reference}`),
+          checkedAt: new Date()
+        }
+      });
+      await prisma.reconciliationIssue.createMany({
+        data: anomalies.map((a) => ({
+          runId: run.id,
+          type: 'DEPOSIT_PROVIDER_MISMATCH',
+          severity: 'HIGH',
+          entityType: 'DepositIntent',
+          entityId: a.intentId,
+          expected: a.expected ?? null,
+          actual: a.actual ?? null,
+          details: a
+        }))
+      });
     }
 
     if (missed.count > 0) {

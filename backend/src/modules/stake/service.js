@@ -1,4 +1,5 @@
 import { postStakeReservation, postStakeRelease } from '../../services/ledgerService.js';
+import { recordDailyUsage } from '../../services/dailyUsageService.js';
 
 /**
  * StakeService — V2 stake lifecycle.
@@ -29,21 +30,27 @@ export class StakeReservationAlreadySettledError extends Error {
  * Idempotent per [matchId, userId]: an existing row is returned untouched so a
  * replayed funding can never double-reserve a player.
  */
-export async function reserveStake(tx, { matchId, userId, amountMinorUnits }) {
+export async function reserveStake(tx, { matchId, userId, amountMinorUnits, currency }) {
   const existing = await tx.stakeReservation.findUnique({
     where: { matchId_userId: { matchId, userId } }
   });
   if (existing) return existing;
-  return await tx.stakeReservation.create({
+  const row = await tx.stakeReservation.create({
     data: { matchId, userId, amountMinorUnits, status: 'RESERVED' }
   });
+  // Count the committed stake in today's usage bucket only on a fresh reserve,
+  // so a replayed funding can never double-count (see reserveStake idempotency).
+  if (currency) {
+    await recordDailyUsage(tx, { userId, currency, stakeCommittedMinorUnits: amountMinorUnits });
+  }
+  return row;
 }
 
 /**
  * Reserves BOTH player stakes for a funded match inside the caller's
  * transaction:
  *   1. StakeReservation rows (RESERVED) for each player
- *   2. V2 ledger STAKE_LOCK posting (balanced, idempotent per match)
+ *   2. V2 ledger STAKE_RESERVED posting (balanced, idempotent per match)
  *
  * `participants` is [{ userId, currency }] for the two players (light/dark),
  * `wallets` are the pre-locked Wallet rows used to serialize matching funds;
@@ -70,7 +77,12 @@ export async function reserveBothStakes(
 
   for (const { userId, wallet } of resolved) {
     reservedOrders.push(
-      await reserveStake(tx, { matchId, userId, amountMinorUnits })
+      await reserveStake(tx, {
+        matchId,
+        userId,
+        amountMinorUnits,
+        currency: wallet?.currency ?? 'NGN'
+      })
     );
 
     ledgerReservations.push({
@@ -88,7 +100,7 @@ export async function reserveBothStakes(
  * Releases BOTH player stakes when a match is abandoned before it ever becomes
  * playable (activation failure / allowed cancellation). Reverses the reserve:
  *   1. StakeReservation rows RESERVED -> RELEASED
- *   2. V2 ledger STAKE_RELEASE posting
+ *   2. V2 ledger STAKE_RELEASED posting
  *
  * Idempotent: the claim token + the ledger's unique stake-release key, and the
  * RESERVED-only guard on the reservation rows, prevent a double release.

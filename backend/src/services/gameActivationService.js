@@ -5,7 +5,7 @@ import logger from '../utils/logger.js';
 import { initializeGame } from '../sockets/gameManager.js';
 import { lockWalletsInOrder } from './matchService.js';
 import { releaseStakes } from '../modules/stake/service.js';
-import { transitionMatch } from '../modules/match/service.js';
+import { isLiveStatus, transitionMatch } from '../modules/match/service.js';
 
 // Lease length for an activation claim. All claims are short (an idempotent
 // Redis init + a boolean mark); a lease this long is only meant to outlive the
@@ -78,12 +78,12 @@ export const finalizeMatchActivation = async (outboxId) => {
   if (!outbox) return currentStatus(outboxId);
 
   try {
-    // initializeGame is idempotent: it reconstructs fresh Redis state when the
-    // key is absent and only repairs the participant pointers when it exists.
-    // It also performs the server-authoritative start: the Match row advances
-    // FUNDED/READY -> IN_PLAY (idempotent CAS), so the game clock and the
-    // settlement gate agree the match is live.
-    await initializeGame(outbox.matchId, outbox.player1Id, outbox.player2Id, outbox.tier);
+    // initializeGame (pending) is idempotent: it writes the holding projection
+    // (status ready_pending, no running clock) when absent and repairs the
+    // participant pointers when it exists. The actual server-authoritative
+    // start (FUNDED/READY -> IN_PLAY + live clock) waits for both players to
+    // ready up in the socket layer (the two-player ready gate).
+    await initializeGame(outbox.matchId, outbox.player1Id, outbox.player2Id, outbox.tier, { pending: true });
     await markActivated(outbox);
     return 'ACTIVATED';
   } catch (err) {
@@ -102,6 +102,78 @@ export const finalizeMatchActivation = async (outboxId) => {
  * finalized) and is guarded by the claim token + the unique
  * (relatedMatchId, REFUND, walletId) ledger index, so it can never refund twice.
  */
+export class MatchNotCancellableError extends Error {
+  constructor(message = 'Match cannot be cancelled') {
+    super(message);
+    this.name = 'MatchNotCancellableError';
+  }
+}
+
+/**
+ * Cancels a participant-requested pre-play match (decision §15). Before any
+ * stake is reserved (DRAFT/OPEN) the match goes straight to CANCELLED with no
+ * money touched. Once funded but before the game is live (FUNDED/READY) both
+ * stakes are released atomically and the match lands RELEASED; the outbox is
+ * frozen RELEASED so the activation sweep never starts a cancelled match. A
+ * live match (IN_PLAY/ACTIVE) can never be cancelled — resign, draw, timeout,
+ * forfeit, server result or a later dispute are the terminal paths.
+ */
+export const cancelPreplayMatch = async (matchId, { endReason = 'cancelled_pre_play' } = {}) => {
+  return await prisma.$transaction(async (tx) => {
+    const match = await tx.match.findUnique({
+      where: { id: matchId },
+      select: {
+        id: true,
+        status: true,
+        playerLightId: true,
+        playerDarkId: true,
+        stakeMinorUnits: true
+      }
+    });
+    if (!match) throw new MatchNotCancellableError('Match not found');
+    if (isLiveStatus(match.status)) {
+      throw new MatchNotCancellableError('Match is in play and cannot be cancelled');
+    }
+
+    if (match.status === 'DRAFT' || match.status === 'OPEN') {
+      await transitionMatch(tx, matchId, 'CANCELLED');
+      await tx.match.update({
+        where: { id: matchId },
+        data: { endReason, endedAt: new Date() }
+      });
+      return { matchId, status: 'CANCELLED', refunded: false };
+    }
+
+    if (match.status === 'FUNDED' || match.status === 'READY') {
+      const [w1, w2] = await lockWalletsInOrder(tx, match.playerLightId, match.playerDarkId);
+      await transitionMatch(tx, matchId, 'RELEASED');
+      const stakeAmount = BigInt(match.stakeMinorUnits);
+      await releaseStakes(tx, {
+        matchId,
+        participants: [
+          { userId: match.playerLightId },
+          { userId: match.playerDarkId }
+        ],
+        amountMinorUnits: stakeAmount,
+        wallets: [w1, w2]
+      });
+      await tx.match.update({
+        where: { id: matchId },
+        data: { endReason, endedAt: new Date() }
+      });
+      // Freeze the durable activation intent: the sweep's early PENDING/
+      // ACTIVATING claim path sees RELEASED and backs off for good.
+      await tx.gameOutbox.updateMany({
+        where: { matchId },
+        data: { status: 'RELEASED', claimToken: null, claimExpiresAt: null }
+      });
+      return { matchId, status: 'RELEASED', refunded: true };
+    }
+
+    throw new MatchNotCancellableError(`Match in state ${match.status} cannot be cancelled`);
+  });
+};
+
 export const releaseMatch = async (outboxId) => {
   const outbox = await takeOutboxClaim(outboxId);
   if (!outbox) return null;
@@ -118,7 +190,7 @@ export const releaseMatch = async (outboxId) => {
       await transitionMatch(tx, outbox.matchId, 'RELEASED');
 
       // Legacy Wallet refund + StakeReservation rows RESERVED -> RELEASED + the
-      // V2 ledger STAKE_RELEASE mirror, all in the same tx.
+      // V2 ledger STAKE_RELEASED mirror, all in the same tx.
       await releaseStakes(tx, {
         matchId: outbox.matchId,
         participants: [

@@ -1,8 +1,11 @@
+import crypto from 'crypto';
 import prisma from '../../utils/db.js';
 import logger from '../../utils/logger.js';
 import { postSettlementWin, postSettlementDraw } from '../../services/ledgerService.js';
 import { enqueueNotificationDelivery, enqueueWalletUpdated } from '../../services/outboxService.js';
 import { LIVE_STATUSES, isLiveStatus } from '../match/service.js';
+import { applyMatchOutcome } from './playerStatsService.js';
+import { FREE_PLAY_MODE } from '../v2/freePlayService.js';
 
 /**
  * Settlement V2. Financial settlement leaves the socket layer and lives here:
@@ -31,6 +34,10 @@ export const BOARD_OUTCOME_REASONS = new Set([
   'DRAW_THREEFOLD',
   'DRAW_25_KING_MOVES'
 ]);
+
+// Ordering of the agreed three-tier ladder, used to derive isRankUp/isRankDown
+// from a rank snapshot. Additive — no additional rank exists without approval.
+const TIER_RANK = { AMATEUR: 0, MASTER: 1, PRO: 2 };
 
 // A settlement is retried up to this many times. Because the claim + posting
 // are transactional and idempotent, the winner is credited exactly once no
@@ -145,8 +152,27 @@ async function loadSettlementOrThrow(tx, matchId) {
  * (a replay returns early), so they are exactly-once by construction; the
  * dedupeKeys keep a genuinely repeated claim from ever stacking a duplicate.
  */
-async function enqueueSettlementEvents(tx, { match, matchId, winnerId, payout }) {
+async function enqueueSettlementEvents(tx, { match, matchId, winnerId, payout, promotions = [] }) {
   const loserId = winnerId === match.playerLightId ? match.playerDarkId : match.playerLightId;
+
+  for (const promo of promotions) {
+    const promoted = promo.isRankUp;
+    const notif = await tx.notification.create({
+      data: {
+        userId: promo.userId,
+        matchId,
+        type: promoted ? 'RANK_UP' : 'RANK_DOWN',
+        title: promoted ? 'Rank Up!' : 'Rank Update',
+        message: promoted
+          ? `You reached ${promo.toRank}. New rating: ${promo.newRating}.`
+          : `You moved to ${promo.toRank}. New rating: ${promo.newRating}.`,
+        link: '/profile'
+      }
+    });
+    await enqueueNotificationDelivery(tx, notif, {
+      dedupeKey: `notify:rank:${matchId}:${promo.userId}:${promo.toRank}`
+    });
+  }
 
   if (winnerId) {
     const winNotif = await tx.notification.create({
@@ -214,12 +240,89 @@ async function readMatch(tx, matchId) {
     select: {
       id: true,
       status: true,
+      mode: true,
       stakeMinorUnits: true,
       playerLightId: true,
       playerDarkId: true,
-      settlementCommissionPercent: true
+      settlementCommissionPercent: true,
+      rated: true
     }
   });
+}
+
+/**
+ * Terminal handling for a free-play match (solo game against the bot).
+ *
+ * The game still ends on exactly the same evidence as a competitive one — a
+ * durable move log, the same clock, the same forfeit/resign rules — but no
+ * money and no rating is involved:
+ *   - the match is claimed LIVE -> COMPLETED, exactly once
+ *   - no ledger entry, no stake reservation, no receipt, no settlement record
+ *   - no rating event and no stats: the bot seat has no User row, and a
+ *     practice game must not move a real player's rating
+ *
+ * It returns the same shape as the financial path (payout 0) so every caller
+ * (socket settle, timeout sweep, disconnect sweep, reconciliation sweep) can
+ * treat it identically.
+ */
+async function settleFreePlayMatch(tx, match, terminalResult) {
+  const { winnerId, endReason } = assertTerminalResultShape(match, terminalResult);
+
+  if (!isLiveStatus(match.status)) {
+    // Already finished: the same idempotent replay contract as the money path.
+    return {
+      claimed: false,
+      replayed: true,
+      payout: 0n,
+      commission: 0n,
+      match,
+      settlement: null,
+      ratings: []
+    };
+  }
+
+  if (BOARD_OUTCOME_REASONS.has(endReason)) {
+    const finalMove = await tx.matchMove.findFirst({
+      where: { matchId: match.id },
+      orderBy: { moveNumber: 'desc' }
+    });
+    if (!finalMove) {
+      throw new InvalidSettlementError('Settlement evidence missing: move log is empty');
+    }
+  }
+
+  const claimed = await tx.match.updateMany({
+    where: { id: match.id, status: { in: LIVE_STATUSES } },
+    data: {
+      status: 'COMPLETED',
+      ...(winnerId ? { winnerId } : {}),
+      endReason,
+      endedAt: new Date()
+    }
+  });
+  if (claimed.count === 0) {
+    return {
+      claimed: false,
+      replayed: true,
+      payout: 0n,
+      commission: 0n,
+      match,
+      settlement: null,
+      ratings: []
+    };
+  }
+
+  logger.info({ matchId: match.id, winnerId: winnerId ?? null, endReason }, 'Free play match finished');
+
+  return {
+    claimed: true,
+    replayed: false,
+    payout: 0n,
+    commission: 0n,
+    match,
+    settlement: null,
+    ratings: []
+  };
 }
 
 /**
@@ -234,6 +337,12 @@ export async function settleMatch(matchId, terminalResult) {
   return prisma.$transaction(async (tx) => {
     const match = await readMatch(tx, matchId);
     if (!match) throw new MatchNotSettleableError(`Match ${matchId} not found`);
+
+    // A free-play game has no money and no rating: it is finished by the same
+    // evidence rules, but settled without touching the ledger or the rating.
+    if (match.mode === FREE_PLAY_MODE) {
+      return settleFreePlayMatch(tx, match, terminalResult);
+    }
 
     if (!isLiveStatus(match.status)) {
       return { ...(await replayResponse(tx, matchId, match)), claimed: false, replayed: true };
@@ -308,11 +417,20 @@ export async function settleMatch(matchId, terminalResult) {
       data: receiptsFor(match, winnerId, settledPayout, settledCommission)
     });
 
+    const outcome = await applyMatchOutcome(tx, {
+      matchId,
+      players: [match.playerLightId, match.playerDarkId].filter(Boolean),
+      winnerId,
+      rated: match.rated ?? true,
+      endReason
+    });
+
     await enqueueSettlementEvents(tx, {
       match,
       matchId,
       winnerId,
-      payout: settledPayout
+      payout: settledPayout,
+      promotions: outcome?.promotions ?? []
     });
 
     logger.info({ matchId, winnerId: winnerId ?? null, payout: settledPayout.toString(), feeBps }, 'Match settled');
@@ -323,7 +441,8 @@ export async function settleMatch(matchId, terminalResult) {
       payout: settledPayout,
       commission: settledCommission,
       match,
-      settlement
+      settlement,
+      ratings: outcome?.ratings ?? []
     };
   });
 }
@@ -334,8 +453,32 @@ async function replayResponse(tx, matchId, match) {
     payout: settlement.netPayoutMinorUnits,
     commission: 2n * BigInt(match.stakeMinorUnits) - settlement.netPayoutMinorUnits,
     match,
-    settlement
+    settlement,
+    ratings: await loadRatingSummaries(tx, matchId)
   };
+}
+
+// Rebuilds the server-authoritative rating summaries from the immutable
+// RatingEvent rows, so a retried settlement returns the SAME rating result
+// instead of recomputing (or double-applying) one.
+async function loadRatingSummaries(tx, matchId) {
+  const events = await tx.ratingEvent.findMany({
+    where: { matchId },
+    orderBy: { createdAt: 'asc' }
+  });
+  return events.map((e) => ({
+    userId: e.userId,
+    result: e.result,
+    previousRating: e.ratingBefore,
+    newRating: e.ratingAfter,
+    ratingDelta: e.delta,
+    previousRank: e.previousRank,
+    newRank: e.newRank,
+    isRankUp: TIER_RANK[e.newRank] > TIER_RANK[e.previousRank],
+    isRankDown: TIER_RANK[e.newRank] < TIER_RANK[e.previousRank],
+    isProvisional: false,
+    rated: e.rated
+  }));
 }
 
 function reservationsFor(match) {
@@ -371,19 +514,29 @@ async function postSettlement(tx, matchId, match, { kind, winnerId, payout, comm
  * Per-player receipts:
  *   WIN  — winner: stake in / net payout out / commission; loser: stake in / 0
  *   DRAW — both: stake in / full stake refund out / 0 fee
+ * Each row carries a server-generated, immutable `reference` (receipt endpoint
+ * 4.3); it is minted once here and never rewritten.
  */
 function receiptsFor(match, winnerId, payout, commission) {
   const stake = BigInt(match.stakeMinorUnits);
+  const entry = (userId, stakeMinorUnits, payoutMinorUnits, feeMinorUnits) => ({
+    matchId: match.id,
+    userId,
+    reference: `rcpt-${crypto.randomUUID()}`,
+    stakeMinorUnits,
+    payoutMinorUnits,
+    feeMinorUnits
+  });
   if (!winnerId) {
     return [
-      { matchId: match.id, userId: match.playerLightId, stakeMinorUnits: stake, payoutMinorUnits: stake, feeMinorUnits: 0n },
-      { matchId: match.id, userId: match.playerDarkId, stakeMinorUnits: stake, payoutMinorUnits: stake, feeMinorUnits: 0n }
+      entry(match.playerLightId, stake, stake, 0n),
+      entry(match.playerDarkId, stake, stake, 0n)
     ];
   }
   const loserId = winnerId === match.playerLightId ? match.playerDarkId : match.playerLightId;
   return [
-    { matchId: match.id, userId: winnerId, stakeMinorUnits: stake, payoutMinorUnits: payout, feeMinorUnits: commission },
-    { matchId: match.id, userId: loserId, stakeMinorUnits: stake, payoutMinorUnits: 0n, feeMinorUnits: 0n }
+    entry(winnerId, stake, payout, commission),
+    entry(loserId, stake, 0n, 0n)
   ];
 }
 

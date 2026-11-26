@@ -10,6 +10,14 @@ export class PaystackGateway extends PaymentGateway {
     if (!this.secretKey) {
       logger.warn('PAYSTACK_SECRET_KEY is missing from environment variables.');
     }
+    // Overridable so a staging box or a local drive can point the gateway at a
+    // stand-in provider without a code change. Defaults to the live API.
+    this.apiBase = (process.env.PAYSTACK_API_BASE || 'https://api.paystack.co').replace(/\/+$/, '');
+    // Where the provider returns the player after a 3-D Secure redirect. Without
+    // it, a completed card charge leaves the WebView on Paystack's own page
+    // instead of coming back to our checkout screen. Env-driven (per environment)
+    // and omitted entirely when unset so nothing is hardcoded in the binary.
+    this.callbackUrl = (process.env.PAYSTACK_CALLBACK_URL || '').trim();
   }
 
   /**
@@ -66,8 +74,12 @@ export class PaystackGateway extends PaymentGateway {
       if (reference) {
         payload.reference = reference;
       }
+      // Send the player back to our checkout screen after the 3-D Secure step.
+      if (this.callbackUrl) {
+        payload.callback_url = this.callbackUrl;
+      }
 
-      const data = await this.fetchWithRetry('https://api.paystack.co/transaction/initialize', {
+      const data = await this.fetchWithRetry(`${this.apiBase}/transaction/initialize`, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${this.secretKey}`,
@@ -119,7 +131,7 @@ export class PaystackGateway extends PaymentGateway {
     }
     try {
       const data = await this.fetchWithRetry(
-        `https://api.paystack.co/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`,
+        `${this.apiBase}/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`,
         {
           method: 'GET',
           headers: { 'Authorization': `Bearer ${this.secretKey}` }
@@ -146,7 +158,7 @@ export class PaystackGateway extends PaymentGateway {
       return { recipientRef: `RCP_SIM_${bankCode}_${String(accountNumber).slice(-4)}` };
     }
     try {
-      const data = await this.fetchWithRetry('https://api.paystack.co/transferrecipient', {
+      const data = await this.fetchWithRetry(`${this.apiBase}/transferrecipient`, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${this.secretKey}`,
@@ -182,7 +194,7 @@ export class PaystackGateway extends PaymentGateway {
       return { providerRef: `TRF_SIM_${crypto.randomUUID()}`, status: 'pending' };
     }
     try {
-      const data = await this.fetchWithRetry('https://api.paystack.co/transfer', {
+      const data = await this.fetchWithRetry(`${this.apiBase}/transfer`, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${this.secretKey}`,
@@ -222,7 +234,7 @@ export class PaystackGateway extends PaymentGateway {
     try {
       const key = encodeURIComponent(reference || providerRef || '');
       const data = await this.fetchWithRetry(
-        `https://api.paystack.co/transfer/verify/${key}`,
+        `${this.apiBase}/transfer/verify/${key}`,
         {
           method: 'GET',
           headers: { 'Authorization': `Bearer ${this.secretKey}` }
