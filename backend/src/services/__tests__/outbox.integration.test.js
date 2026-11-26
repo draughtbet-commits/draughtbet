@@ -15,6 +15,11 @@ describeIntegration('Outbox pipeline (real PostgreSQL)', () => {
   const keys = [];
   const trackKey = (k) => keys.push(k);
 
+  beforeAll(async () => {
+    // Clean any un-drained pending events left by prior suites so batch-size assertions are deterministic
+    await prisma.outboxEvent.deleteMany({ where: { status: 'PENDING' } });
+  });
+
   const cleanup = async () => {
     if (keys.length === 0) return;
     try {

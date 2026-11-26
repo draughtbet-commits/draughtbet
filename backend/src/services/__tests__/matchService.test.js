@@ -30,9 +30,18 @@ const mockPrisma = {
     create: jest.fn(),
     update: jest.fn()
   },
+  rulesetVersion: {
+    findFirst: jest.fn(async () => ({ id: 'draughts-x1-w' }))
+  },
+  platformConfigVersion: {
+    findFirst: jest.fn(async () => ({ id: 'cfg-v1' }))
+  },
   stakeReservation: {
     findUnique: jest.fn(),
     create: jest.fn()
+  },
+  saferPlayDailyUsage: {
+    upsert: jest.fn()
   },
   gameOutbox: {
     create: jest.fn()
@@ -112,6 +121,8 @@ describe('matchService debitStakes', () => {
         stakeMinorUnits: 5000n,
         settlementCommissionPercent: 20,
         timeControlSeconds: 45,
+        rulesetDefId: 'draughts-x1-w',
+        configVersionId: 'cfg-v1',
         participants: {
           create: [
             { userId: 'player-a', side: 'LIGHT' },
@@ -134,10 +145,10 @@ describe('matchService debitStakes', () => {
     expect(mockPrisma.wallet.update).not.toHaveBeenCalled();
     expect(mockPrisma.ledgerEntry.aggregate).toHaveBeenCalledTimes(2);
 
-    // ONE balanced STAKE_LOCK posting with a 4-entry net-zero set
+    // ONE balanced stake-reservation posting with a 4-entry net-zero set
     // (AVAILABLE -5000 -> LOCKED +5000 for each player) in the same tx.
     expect(mockPrisma.ledgerTransaction.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({ type: 'STAKE_LOCK' })
+      data: expect.objectContaining({ type: 'STAKE_RESERVED' })
     });
     expect(mockPrisma.ledgerEntry.create).toHaveBeenCalledTimes(4);
     const entryAmounts = mockPrisma.ledgerEntry.create.mock.calls.map(([c]) => c.data.amountMinorUnits);

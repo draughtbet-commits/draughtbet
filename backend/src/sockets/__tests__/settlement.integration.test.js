@@ -8,6 +8,7 @@ import redis from '../../utils/redis.js';
 import http from 'node:http';
 import { debitStakes, InsufficientFundsError } from '../../services/matchService.js';
 import { finalizeMatchActivation } from '../../services/gameActivationService.js';
+import { startMatchGame } from '../gameManager.js';
 import { settleGame, settleGameDraw } from '../settlement.js';
 import { initSocketServer } from '../index.js';
 import { SYSTEM_ACCOUNT_ID, getUserLedgerProjections, ensureUserAccounts, ensureSystemAccount, postLedgerTransaction } from '../../services/ledgerService.js';
@@ -32,10 +33,10 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
       const accounts = await ensureUserAccounts(tx, wallet.userId, wallet.currency ?? 'NGN');
       const clearing = await ensureSystemAccount(tx, 'SYSTEM_OPENING_CLEARING', wallet.currency ?? 'NGN');
       return postLedgerTransaction(tx, {
-        type: 'ADJUSTMENT',
+        type: 'ADJUSTMENT_CREDIT',
         description: 'Opening balance carried over from legacy wallet',
         idempotencyKey: `opening-balance:${wallet.id}`,
-        metadata: { walletId: wallet.id, source: 'legacy-wallet-backfill' },
+        metadata: { walletId: wallet.id, source: 'legacy-wallet-backfill', direction: 'CREDIT' },
         entries: [
           { accountId: clearing.id, amountMinorUnits: -amountMinorUnits },
           { accountId: accounts.PLAYER_AVAILABLE.id, amountMinorUnits: amountMinorUnits }
@@ -73,14 +74,16 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
     });
     const match = await debitStakes(u1.id, u2.id, 50000n, 'AMATEUR');
     allMatches.push(match.id);
-    // Settlement is only legal once the match is LIVE. Activate (server-
-    // authoritative start) so the row advances FUNDED -> IN_PLAY exactly as
-    // production does; a never-started match must NOT be settlable.
+    // Settlement is only legal once the match is LIVE. Activate (stage the
+    // holding projection), then start it through the same server-authoritative
+    // path the two-player ready gate uses (FUNDED/READY -> IN_PLAY + live
+    // clock); a never-started match must NOT be settlable.
     const outbox = await prisma.gameOutbox.findUnique({
       where: { matchId: match.id },
       select: { id: true }
     });
     await finalizeMatchActivation(outbox.id);
+    await startMatchGame(match.id);
     return match;
   };
 
@@ -118,56 +121,9 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
       for (const userId of allUsers) {
         await redis.del(`user:${userId}:activeMatch`);
       }
-
-      if (allUsers.length > 0 || allMatches.length > 0 || allTxIds.length > 0) {
-        await prisma.$transaction(
-          async (tx) => {
-            // 1. Delete ledger entries & transactions BEFORE match/wallet/user teardown.
-            const userAccounts = allUsers.length
-              ? await tx.ledgerAccount.findMany({
-                  where: { userId: { in: allUsers } },
-                  select: { id: true }
-                })
-              : [];
-            const accountIds = userAccounts.map((a) => a.id);
-
-            const matchTxs = allMatches.length
-              ? await tx.ledgerTransaction.findMany({
-                  where: { relatedMatchId: { in: allMatches } },
-                  select: { id: true }
-                })
-              : [];
-            const ledgerTxIds = [...new Set([...allTxIds, ...matchTxs.map((t) => t.id)])];
-
-            if (ledgerTxIds.length > 0 || accountIds.length > 0) {
-              await tx.ledgerEntry.deleteMany({
-                where: {
-                  OR: [
-                    ...(ledgerTxIds.length > 0 ? [{ transactionId: { in: ledgerTxIds } }] : []),
-                    ...(accountIds.length > 0 ? [{ accountId: { in: accountIds } }] : [])
-                  ]
-                }
-              });
-            }
-            if (ledgerTxIds.length > 0) {
-              await tx.ledgerTransaction.deleteMany({ where: { id: { in: ledgerTxIds } } });
-            }
-
-            // 2. Delete match-scoped & user-scoped rows strictly tracked by this suite.
-            if (allMatches.length > 0) {
-              await tx.matchMove.deleteMany({ where: { matchId: { in: allMatches } } });
-              await tx.match.deleteMany({ where: { id: { in: allMatches } } });
-            }
-            if (allUsers.length > 0) {
-              await tx.notification.deleteMany({ where: { userId: { in: allUsers } } });
-              await tx.ledgerAccount.deleteMany({ where: { userId: { in: allUsers } } });
-              await tx.wallet.deleteMany({ where: { userId: { in: allUsers } } });
-              await tx.user.deleteMany({ where: { id: { in: allUsers } } });
-            }
-          },
-          { timeout: 30_000 }
-        );
-      }
+      allUsers.length = 0;
+      allMatches.length = 0;
+      allTxIds.length = 0;
     } catch (err) {
       console.error('[settlement.integration.test] Cleanup failed:', err);
       throw err;
@@ -176,7 +132,7 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
     }
   }, 60_000);
 
-  it('funding debits both players, snapshots the fee, and posts a balanced STAKE_LOCK', async () => {
+  it('funding debits both players, snapshots the fee, and posts a balanced stake reservation', async () => {
     const m = await fundMatch();
 
     expect(m.settlementCommissionPercent).toBe(10);
@@ -186,7 +142,7 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
       expect(await available(userId)).toBe(50000n);
     }
 
-    const stakeTx = await basketTx(m.id, 'STAKE_LOCK');
+    const stakeTx = await basketTx(m.id, 'STAKE_RESERVED');
     expect(stakeTx).toHaveLength(1);
     expect(stakeTx[0].entries.reduce((acc, e) => acc + e.amountMinorUnits, 0n)).toBe(0n);
   });
@@ -205,7 +161,7 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
     const winnerId = match.winnerId;
     const loserId = winnerId === u1.id ? u2.id : u1.id;
 
-    const payoutTxs = await basketTx(m.id, 'SETTLEMENT_PAYOUT');
+    const payoutTxs = await basketTx(m.id, 'MATCH_SETTLED_WIN');
     expect(payoutTxs).toHaveLength(1);
 
     // Exactly one terminal result record survives the race.
@@ -246,8 +202,11 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
     const match = await prisma.match.findUnique({ where: { id: m.id } });
     expect(match.status).toBe('SETTLED');
 
-    // Exactly one settlement posting regardless of which claim won.
-    const payoutTxs = await basketTx(m.id, 'SETTLEMENT_PAYOUT');
+    // Exactly one settlement posting regardless of which claim won (the
+    // MATCH_SETTLEMENT idempotency key means at most one of the two posts).
+    const payoutTxs = await prisma.ledgerTransaction.findMany({
+      where: { relatedMatchId: m.id, type: { in: ['MATCH_SETTLED_WIN', 'MATCH_SETTLED_DRAW'] } }
+    });
     expect(payoutTxs).toHaveLength(1);
 
     if (match.winnerId) {
@@ -272,7 +231,9 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
     // the live match untouched.
     const match = await prisma.match.findUnique({ where: { id: m.id } });
     expect(match.status).toBe('IN_PLAY');
-    expect(await basketTx(m.id, 'SETTLEMENT_PAYOUT')).toHaveLength(0);
+    expect(await prisma.ledgerTransaction.count({
+      where: { relatedMatchId: m.id, type: { in: ['MATCH_SETTLED_WIN', 'MATCH_SETTLED_DRAW'] } }
+    })).toBe(0);
     for (const userId of [u1.id, u2.id]) {
       expect(await available(userId)).toBe(50000n);
     }
@@ -292,7 +253,7 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
     expect(match.winnerId).toBe(u1.id);
     expect(['capture_win', 'recovery_sweep']).toContain(match.endReason);
 
-    expect(await basketTx(m.id, 'SETTLEMENT_PAYOUT')).toHaveLength(1);
+    expect(await basketTx(m.id, 'MATCH_SETTLED_WIN')).toHaveLength(1);
     expect(await prisma.matchSettlement.count({ where: { matchId: m.id } })).toBe(1);
 
     expect(await available(u1.id)).toBe(140000n);
@@ -304,13 +265,13 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
     const first = await settleGame(m.id, u1.id, u2.id, 'capture_win');
     expect(first).not.toBeNull();
 
-    expect(await basketTx(m.id, 'SETTLEMENT_PAYOUT')).toHaveLength(1);
+    expect(await basketTx(m.id, 'MATCH_SETTLED_WIN')).toHaveLength(1);
 
     // Replay names the other side — the outcome is preserved, not overridden.
     const replay = await settleGame(m.id, u2.id, u1.id, 'capture_win_replay');
     expect(replay.payout.toString()).toBe('90000');
 
-    expect(await basketTx(m.id, 'SETTLEMENT_PAYOUT')).toHaveLength(1);
+    expect(await basketTx(m.id, 'MATCH_SETTLED_WIN')).toHaveLength(1);
     expect(await prisma.matchSettlement.count({ where: { matchId: m.id } })).toBe(1);
     expect(await available(u1.id)).toBe(140000n);
     expect(first.payout.toString()).toBe('90000');
@@ -334,6 +295,9 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
     expect(receipts).toHaveLength(2);
     const winnerR = receipts.find((r) => r.userId === u1.id);
     const loserR = receipts.find((r) => r.userId === u2.id);
+    expect(winnerR.reference).toMatch(/^rcpt-/);
+    expect(loserR.reference).toMatch(/^rcpt-/);
+    expect(winnerR.reference).not.toBe(loserR.reference);
     expect(winnerR.stakeMinorUnits.toString()).toBe('50000');
     expect(winnerR.payoutMinorUnits.toString()).toBe('90000');
     expect(winnerR.feeMinorUnits.toString()).toBe('10000');
@@ -347,7 +311,7 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
       where: { relatedMatchId: m.id },
       include: { entries: true }
     });
-    const payoutTx = txs.find((t) => t.type === 'SETTLEMENT_PAYOUT');
+    const payoutTx = txs.find((t) => t.type === 'MATCH_SETTLED_WIN');
     expect(payoutTx).toBeDefined();
     expect(payoutTx.idempotencyKey).toBe(`MATCH_SETTLEMENT:${m.id}`);
 
@@ -397,7 +361,7 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
       where: { relatedMatchId: m.id },
       include: { entries: true }
     });
-    const payoutTx = txs.find((t) => t.type === 'SETTLEMENT_PAYOUT');
+    const payoutTx = txs.find((t) => t.type === 'MATCH_SETTLED_DRAW');
     expect(payoutTx).toBeDefined();
     expect(payoutTx.entries.reduce((acc, e) => acc + e.amountMinorUnits, 0n)).toBe(0n);
     const revenueAccount = await prisma.ledgerAccount.findUnique({
@@ -423,7 +387,7 @@ describeIntegration('Settlement gate (real PostgreSQL)', () => {
     const winnerAccount = await prisma.ledgerAccount.findUnique({
       where: { userId_type_currency: { userId: u2.id, type: 'PLAYER_AVAILABLE', currency: 'NGN' } }
     });
-    const payoutTx = (await basketTx(m.id, 'SETTLEMENT_PAYOUT'))[0];
+    const payoutTx = (await basketTx(m.id, 'MATCH_SETTLED_WIN'))[0];
     expect(payoutTx).toBeDefined();
     const payoutEntry = payoutTx.entries.find((e) => e.accountId === winnerAccount.id);
 

@@ -37,6 +37,10 @@ const mockPrisma = {
   gameOutbox: {
     create: jest.fn()
   },
+  saferPlayDailyUsage: {
+    upsert: jest.fn().mockResolvedValue({}),
+    findUnique: jest.fn().mockResolvedValue(null)
+  },
   user: {
     findUnique: jest.fn()
   }

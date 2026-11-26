@@ -69,6 +69,7 @@ const MATRIX = {
   ],
   GAME_OPERATIONS: [
     'audit.read',
+    'match.evidence.read',
     'config.read',
     'config.propose.game',
     'flags.read',

@@ -112,40 +112,9 @@ describeIntegration('Call-out acceptance policy (real PostgreSQL)', () => {
   afterAll(async () => {
     try {
       if (allUsers.length > 0 || allMatches.length > 0 || allCallouts.length > 0) {
-        const seedKeys = allUsers.map((uId) => `callout:test:seed:${uId}`);
         await prisma.$transaction(
           async (tx) => {
-            const userAccounts = allUsers.length
-              ? await tx.ledgerAccount.findMany({
-                where: { userId: { in: allUsers } },
-                select: { id: true }
-              })
-              : [];
-            const accountIds = userAccounts.map((a) => a.id);
-            const txs = await tx.ledgerTransaction.findMany({
-              where: {
-                OR: [
-                  ...(allMatches.length > 0 ? [{ relatedMatchId: { in: allMatches } }] : []),
-                  ...(seedKeys.length > 0 ? [{ idempotencyKey: { in: seedKeys } }] : [])
-                ]
-              },
-              select: { id: true }
-            });
-            const ledgerTxIds = txs.map((t) => t.id);
-
-            if (ledgerTxIds.length > 0 || accountIds.length > 0) {
-              await tx.ledgerEntry.deleteMany({
-                where: {
-                  OR: [
-                    ...(ledgerTxIds.length > 0 ? [{ transactionId: { in: ledgerTxIds } }] : []),
-                    ...(accountIds.length > 0 ? [{ accountId: { in: accountIds } }] : [])
-                  ]
-                }
-              });
-            }
-            if (ledgerTxIds.length > 0) {
-              await tx.ledgerTransaction.deleteMany({ where: { id: { in: ledgerTxIds } } });
-            }
+            // Delete domain rows. Append-only ledger rows are preserved.
             if (allMatches.length > 0) {
               await tx.matchMove.deleteMany({ where: { matchId: { in: allMatches } } });
               await tx.match.deleteMany({ where: { id: { in: allMatches } } });
@@ -153,15 +122,11 @@ describeIntegration('Call-out acceptance policy (real PostgreSQL)', () => {
             if (allCallouts.length > 0) {
               await tx.callout.deleteMany({ where: { id: { in: allCallouts } } });
             }
-            if (allUsers.length > 0) {
-              await tx.ledgerAccount.deleteMany({ where: { userId: { in: allUsers } } });
-              await tx.wallet.deleteMany({ where: { userId: { in: allUsers } } });
-              await tx.user.deleteMany({ where: { id: { in: allUsers } } });
-            }
           },
           { timeout: 30_000 }
         );
       }
+      await prisma.saferPlayDailyUsage.deleteMany({ where: { userId: { in: allUsers } } });
     } catch (err) {
       console.error('[callout.integration.test] Cleanup failed:', err);
       throw err;
@@ -170,7 +135,7 @@ describeIntegration('Call-out acceptance policy (real PostgreSQL)', () => {
     }
   }, 60_000);
 
-  it('accepts an eligible player: one match, one STAKE_LOCK posting, callout ACCEPTED', async () => {
+  it('accepts an eligible player: one match, one stake reservation, callout ACCEPTED', async () => {
     const challenger = await makeUser('c');
     const acceptor = await makeUser('a');
     const callout = await makeCallout(challenger.id);
@@ -193,7 +158,7 @@ describeIntegration('Call-out acceptance policy (real PostgreSQL)', () => {
     expect(claimed.status).toBe('ACCEPTED');
     expect(claimed.acceptedBy).toBe(acceptor.id);
 
-    // ONE balanced STAKE_LOCK posting (both players' entries) per match.
+    // ONE balanced stake-reservation posting (both players' entries) per match.
     expect(await countLedger(payload.id)).toBe(1);
     for (const userId of [challenger.id, acceptor.id]) {
       await assertWallet(userId, 9000000n);

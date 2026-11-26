@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from '@jest/globals';
 import 'dotenv/config';
+process.env.ADMIN_MFA_ENFORCED = 'false';
 import express from 'express';
 import request from 'supertest';
 import prisma from '../../../utils/db.js';
@@ -65,23 +66,19 @@ describeIntegration('Focused Security Verification: 3 Core Pillars', () => {
   });
 
   afterAll(async () => {
-    if (testPlayer) {
-      await prisma.ledgerEntry.deleteMany({ where: { account: { userId: testPlayer.id } } });
-      await prisma.ledgerAccount.deleteMany({ where: { userId: testPlayer.id } });
-      await prisma.wallet.deleteMany({ where: { userId: testPlayer.id } });
-      await prisma.saferPlayProfile.deleteMany({ where: { userId: testPlayer.id } });
-      await prisma.saferPlayEvent.deleteMany({ where: { userId: testPlayer.id } });
-      await prisma.user.deleteMany({ where: { id: testPlayer.id } });
-    }
-    if (auditorUser) {
-      await prisma.adminAuditLog.deleteMany({ where: { adminId: auditorUser.id } });
-      await prisma.adminRoleAssignment.deleteMany({ where: { userId: auditorUser.id } });
-      await prisma.user.deleteMany({ where: { id: auditorUser.id } });
-    }
-    if (superAdminUser) {
-      await prisma.adminAuditLog.deleteMany({ where: { adminId: superAdminUser.id } });
-      await prisma.adminRoleAssignment.deleteMany({ where: { userId: superAdminUser.id } });
-      await prisma.user.deleteMany({ where: { id: superAdminUser.id } });
+    try {
+      if (testPlayer) {
+        await prisma.saferPlayProfile.deleteMany({ where: { userId: testPlayer.id } });
+        await prisma.saferPlayEvent.deleteMany({ where: { userId: testPlayer.id } });
+      }
+      if (auditorUser) {
+        await prisma.adminRoleAssignment.deleteMany({ where: { userId: auditorUser.id } });
+      }
+      if (superAdminUser) {
+        await prisma.adminRoleAssignment.deleteMany({ where: { userId: superAdminUser.id } });
+      }
+    } catch {
+      // Best-effort cleanup of non-append-only test artifacts
     }
     await prisma.$disconnect();
   });
@@ -187,6 +184,7 @@ describeIntegration('Focused Security Verification: 3 Core Pillars', () => {
           userId: testPlayer.id,
           amountMinorUnits: '-5000',
           direction: 'CREDIT',
+          reason: 'Test negative',
           reference: `neg-ctrl-${Date.now()}`
         });
       expect(resNeg.status).toBe(400);
@@ -199,6 +197,7 @@ describeIntegration('Focused Security Verification: 3 Core Pillars', () => {
           userId: testPlayer.id,
           amountMinorUnits: '0',
           direction: 'CREDIT',
+          reason: 'Test zero',
           reference: `zero-ctrl-${Date.now()}`
         });
       expect(resZero.status).toBe(400);
@@ -210,8 +209,9 @@ describeIntegration('Focused Security Verification: 3 Core Pillars', () => {
         .set('Authorization', `Bearer ${superAdminToken}`)
         .send({
           userId: testPlayer.id,
-          amountMinorUnits: '9999999999', // player has 0 balance
+          amountMinorUnits: '500000', // player has 0 balance
           direction: 'DEBIT',
+          reason: 'Overdraw security test',
           reference: `overdraw-ref-${Date.now()}`
         });
       expect([409, 422]).toContain(resDebit.status);
@@ -223,6 +223,7 @@ describeIntegration('Focused Security Verification: 3 Core Pillars', () => {
         userId: testPlayer.id,
         amountMinorUnits: '25000', // 250 NGN
         direction: 'CREDIT',
+        reason: 'Idempotency test',
         reference: uniqueRef
       };
 
@@ -299,10 +300,18 @@ describeIntegration('Focused Security Verification: 3 Core Pillars', () => {
     });
 
     it('blocks re-deciding an already finalized dispute', async () => {
+      const disputeOpponent = await prisma.user.create({
+        data: {
+          email: `sec-opp-${Date.now()}@test.internal`,
+          passwordHash: 'hash-placeholder',
+          kycStatus: 'VERIFIED'
+        }
+      });
+
       const match = await prisma.match.create({
         data: {
           playerLightId: testPlayer.id,
-          playerDarkId: superAdminUser.id,
+          playerDarkId: disputeOpponent.id,
           tier: 'AMATEUR',
           stakeMinorUnits: 1000n,
           status: 'COMPLETED'
@@ -335,6 +344,7 @@ describeIntegration('Focused Security Verification: 3 Core Pillars', () => {
       // Clean up
       await prisma.disputeCase.delete({ where: { id: dispute.id } });
       await prisma.match.delete({ where: { id: match.id } });
+      await prisma.user.delete({ where: { id: disputeOpponent.id } });
     });
   });
 });

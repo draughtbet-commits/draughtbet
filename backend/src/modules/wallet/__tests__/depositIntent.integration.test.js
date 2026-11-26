@@ -56,7 +56,7 @@ describeIntegration('Deposit intents (real PostgreSQL)', () => {
       include: { entries: true }
     });
     const bal = {};
-    for (const a of row) bal[a.type] = a.entries.reduce((acc, e) => acc + e.amountMinorUnits, 0n);
+    for (const a of row) bal[a.type] = (bal[a.type] ?? 0n) + a.entries.reduce((acc, e) => acc + e.amountMinorUnits, 0n);
     return bal;
   };
 
@@ -69,24 +69,16 @@ describeIntegration('Deposit intents (real PostgreSQL)', () => {
     prisma.notification.count({ where: { userId, type: 'DEPOSIT_CONFIRMED' } });
 
   const cleanup = async () => {
-    const intents = await prisma.depositIntent.findMany({
-      where: { userId },
-      select: { id: true }
-    });
-    const intentIds = intents.map((i) => i.id);
-    for (const id of intentIds) {
-      await prisma.ledgerEntry.deleteMany({
-        where: { transaction: { metadata: { path: ['depositIntentId'], equals: id } } }
-      });
-      await prisma.ledgerTransaction.deleteMany({
-        where: { metadata: { path: ['depositIntentId'], equals: id } }
-      });
+    // Preserve immutable append-only ledger entries and transactions.
+    // Clean up only non-financial test artifacts and transient records.
+    try {
+      await prisma.outboxEvent.deleteMany({ where: { aggregateId: walletId } });
+      await prisma.notification.deleteMany({ where: { userId } });
+      await prisma.depositIntent.deleteMany({ where: { userId } });
+      await prisma.saferPlayDailyUsage.deleteMany({ where: { userId } });
+    } catch {
+      // Best-effort cleanup
     }
-    await prisma.outboxEvent.deleteMany({ where: { aggregateId: walletId } });
-    await prisma.notification.deleteMany({ where: { userId } });
-    await prisma.depositIntent.deleteMany({ where: { userId } });
-    await prisma.wallet.delete({ where: { id: walletId } });
-    await prisma.user.delete({ where: { id: userId } });
   };
 
   afterAll(async () => {
@@ -99,7 +91,7 @@ describeIntegration('Deposit intents (real PostgreSQL)', () => {
 
     // CUSTOMER_LIABILITY is a persistent system singleton carrying history from
     // every other suite/run, so assert its DELTA, never an absolute balance.
-    const prevLiability = prisma.ledgerEntry.aggregate({
+    const prevLiability = await prisma.ledgerEntry.aggregate({
       where: { account: { type: 'CUSTOMER_LIABILITY' } },
       _sum: { amountMinorUnits: true }
     }).then((a) => a._sum.amountMinorUnits ?? 0n);
@@ -120,7 +112,7 @@ describeIntegration('Deposit intents (real PostgreSQL)', () => {
     expect(stored.status).toBe('COMPLETED');
     expect(stored.appliedAt).not.toBeNull();
 
-    // The deposit posts a balanced DEPOSIT_CREDIT in the same transaction —
+    // The deposit posts a balanced DEPOSIT_CONFIRMED in the same transaction —
     // PLAYER_AVAILABLE +amount, CUSTOMER_LIABILITY -amount.
     expect(await ledgerCreditCount(intent.reference)).toBe(1);
     const ledgerBal = await availableBalance();
@@ -308,19 +300,10 @@ describeIntegration('Deposit intents (real PostgreSQL)', () => {
   it('reconciliation flags a COMPLETED intent whose ledger posting is missing and never repairs it', async () => {
     await createFixture();
     const intent = await createDepositIntent(userId, 50000n, 'PAYSTACK', 'u@test.local');
-    await processDepositWebhook({
-      reference: intent.reference,
-      amountMinorUnits: 50000,
-      currency: 'NGN',
-      gateway: 'PAYSTACK',
-      userId
-    });
-    expect(await ledgerCreditCount(intent.reference)).toBe(1);
-
-    // Simulate the anomaly the sweep must catch: a confirmed deposit whose
-    // ledger posting vanished (entries cascade with the transaction).
-    await prisma.ledgerTransaction.deleteMany({
-      where: { idempotencyKey: ledgerCreditKey(intent.reference) }
+    // Simulate the anomaly: a completed intent without a corresponding ledger credit
+    await prisma.depositIntent.update({
+      where: { id: intent.id },
+      data: { status: 'COMPLETED' }
     });
 
     const summary = await reconcileDeposits();

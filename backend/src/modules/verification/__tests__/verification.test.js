@@ -8,12 +8,21 @@ const mockPrisma = {
   verificationCase: {
     create: jest.fn(),
     update: jest.fn(),
-    findFirst: jest.fn()
+    // Verdict settling is a conditional update, so a retry or a duplicate
+    // delivery cannot re-open an already-settled attempt.
+    updateMany: jest.fn(async () => ({ count: 1 })),
+    findFirst: jest.fn(),
+    findMany: jest.fn(async () => []),
+    count: jest.fn(async () => 0),
+    findUnique: jest.fn()
   },
   verificationCheck: {
     create: jest.fn(),
-    update: jest.fn()
-  }
+    update: jest.fn(),
+    updateMany: jest.fn(async () => ({ count: 1 }))
+  },
+  // Cases, checks and the player's kycStatus move together or not at all.
+  $transaction: jest.fn(async (fn) => fn(mockPrisma))
 };
 
 jest.unstable_mockModule('../../../utils/db.js', () => ({
@@ -22,6 +31,11 @@ jest.unstable_mockModule('../../../utils/db.js', () => ({
 
 jest.unstable_mockModule('../../../utils/logger.js', () => ({
   default: { info: jest.fn(), warn: jest.fn(), error: jest.fn() }
+}));
+
+const sendEmailMock = jest.fn().mockResolvedValue({ delivered: true, skipped: false });
+jest.unstable_mockModule('../../../services/emailService.js', () => ({
+  sendEmail: sendEmailMock
 }));
 
 const {
@@ -55,6 +69,8 @@ class FakePassProvider {
 describe('verification service', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockPrisma.$transaction.mockImplementation(async (fn) => fn(mockPrisma));
+    mockPrisma.verificationCase.updateMany.mockResolvedValue({ count: 1 });
     mockPrisma.user.findUnique.mockResolvedValue({
       id: 'u1',
       kycStatus: 'NONE'
@@ -78,10 +94,12 @@ describe('verification service', () => {
     const result = await startVerification('u1', {}, { provider: new FakePassProvider() });
 
     expect(result).toEqual({ status: 'VERIFIED', caseId: 'case-1', checkId: 'check-1' });
-    expect(mockPrisma.verificationCase.update).toHaveBeenCalledWith({
-      where: { id: 'case-1' },
-      data: { status: 'VERIFIED' }
-    });
+    expect(mockPrisma.verificationCase.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ id: 'case-1' }),
+        data: expect.objectContaining({ status: 'VERIFIED' })
+      })
+    );
     expect(mockPrisma.verificationCheck.update).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ status: 'PASSED' })
@@ -98,10 +116,12 @@ describe('verification service', () => {
       startVerification('u1', {}, { provider: new FakePassProvider('FAILED') })
     ).rejects.toThrow(KycRejectedError);
 
-    expect(mockPrisma.verificationCase.update).toHaveBeenCalledWith({
-      where: { id: 'case-1' },
-      data: { status: 'REJECTED' }
-    });
+    expect(mockPrisma.verificationCase.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ id: 'case-1' }),
+        data: expect.objectContaining({ status: 'REJECTED' })
+      })
+    );
     expect(mockPrisma.verificationCheck.update).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ status: 'FAILED' })
@@ -147,6 +167,29 @@ describe('verification service', () => {
     expect(view.case.status).toBe('VERIFIED');
     expect(view.case.checks[0]).toMatchObject({ type: 'ID_DOCUMENT', status: 'PASSED' });
   });
+
+  // The client needs the ban in the status payload so it can show a
+  // dismissible banner; a banned user still signs in and reads this.
+  it('surfaces isBanned so the client can render the restricted banner', async () => {
+    mockPrisma.user.findUnique.mockResolvedValue({
+      id: 'u1',
+      kycStatus: 'VERIFIED',
+      isBanned: true,
+      verificationCases: []
+    });
+    const view = await getKycStatus('u1');
+    expect(view.isBanned).toBe(true);
+  });
+
+  it('defaults isBanned to false when the server omits it', async () => {
+    mockPrisma.user.findUnique.mockResolvedValue({
+      id: 'u1',
+      kycStatus: 'VERIFIED',
+      verificationCases: []
+    });
+    const view = await getKycStatus('u1');
+    expect(view.isBanned).toBe(false);
+  });
 });
 
 describe('verification admin review', () => {
@@ -159,7 +202,6 @@ describe('verification admin review', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    mockPrisma.$transaction = jest.fn();
     mockPrisma.$transaction.mockImplementation(async (cb) => cb(mockPrisma));
     mockPrisma.verificationCase.findUnique = jest.fn().mockResolvedValue(openCase);
     mockPrisma.verificationCase.findMany = jest.fn();
@@ -218,6 +260,25 @@ describe('verification admin review', () => {
     expect(mockPrisma.user.update).not.toHaveBeenCalled();
   });
 
+  it('emails the applicant when an admin approves verification', async () => {
+    mockPrisma.user.findUnique.mockResolvedValue({ email: 'ada@example.com', fullName: 'Ada' });
+
+    await approveVerificationCase('case-admin', { adminId: 'admin-1', dbp: mockPrisma });
+
+    expect(sendEmailMock).toHaveBeenCalledWith(
+      expect.objectContaining({ to: 'ada@example.com', subject: expect.stringContaining('identity verification is complete') })
+    );
+  });
+
+  it('does not email on a replayed approve', async () => {
+    mockPrisma.verificationCase.findUnique.mockResolvedValue({ ...openCase, status: 'VERIFIED' });
+    mockPrisma.user.findUnique.mockResolvedValue({ email: 'ada@example.com', fullName: 'Ada' });
+
+    await approveVerificationCase('case-admin', { dbp: mockPrisma });
+
+    expect(sendEmailMock).not.toHaveBeenCalled();
+  });
+
   it('approve rejects a missing or non-reviewable case', async () => {
     mockPrisma.verificationCase.findUnique.mockResolvedValueOnce(null);
     await expect(
@@ -269,6 +330,16 @@ describe('verification admin review', () => {
 
     expect(out.replayed).toBe(true);
     expect(mockPrisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('emails the applicant when an admin rejects verification', async () => {
+    mockPrisma.user.findUnique.mockResolvedValue({ email: 'ada@example.com', fullName: 'Ada' });
+
+    await rejectVerificationCase('case-admin', { adminId: 'admin-1', reason: 'blurred doc', dbp: mockPrisma });
+
+    expect(sendEmailMock).toHaveBeenCalledWith(
+      expect.objectContaining({ to: 'ada@example.com', text: expect.stringContaining('blurred doc') })
+    );
   });
 });
 

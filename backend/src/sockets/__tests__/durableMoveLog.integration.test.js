@@ -9,7 +9,7 @@ import http from 'node:http';
 const prisma = (await import('../../utils/db.js')).default;
 const redis = (await import('../../utils/redis.js')).default;
 const { debitStakes } = await import('../../services/matchService.js');
-const { reconstructMoveHistory, initializeGame, handleMoveSubmit } = await import('../gameManager.js');
+const { reconstructMoveHistory, initializeGame, handleMoveSubmit, startMatchGame } = await import('../gameManager.js');
 const { initSocketServer } = await import('../index.js');
 const { settleGame, InvalidSettlementError } = await import('../settlement.js');
 const { createInitialBoard, applyMove, getLegalMoves, COLOR_WHITE } = await import('../../modules/engine/index.js');
@@ -84,51 +84,9 @@ describeIntegration('Durable move log (real PostgreSQL + Redis)', () => {
       for (const userId of allUsers) {
         await redis.del(`user:${userId}:activeMatch`);
       }
-      if (allUsers.length > 0 || allMatches.length > 0 || allTxIds.length > 0) {
-        await prisma.$transaction(
-          async (tx) => {
-            const userAccounts = allUsers.length
-              ? await tx.ledgerAccount.findMany({
-                  where: { userId: { in: allUsers } },
-                  select: { id: true }
-                })
-              : [];
-            const accountIds = userAccounts.map((a) => a.id);
-            const matchTxs = allMatches.length
-              ? await tx.ledgerTransaction.findMany({
-                  where: { relatedMatchId: { in: allMatches } },
-                  select: { id: true }
-                })
-              : [];
-            const ledgerTxIds = [...new Set([...allTxIds, ...matchTxs.map((t) => t.id)])];
-
-            if (ledgerTxIds.length > 0 || accountIds.length > 0) {
-              await tx.ledgerEntry.deleteMany({
-                where: {
-                  OR: [
-                    ...(ledgerTxIds.length > 0 ? [{ transactionId: { in: ledgerTxIds } }] : []),
-                    ...(accountIds.length > 0 ? [{ accountId: { in: accountIds } }] : [])
-                  ]
-                }
-              });
-            }
-            if (ledgerTxIds.length > 0) {
-              await tx.ledgerTransaction.deleteMany({ where: { id: { in: ledgerTxIds } } });
-            }
-            if (allMatches.length > 0) {
-              await tx.matchMove.deleteMany({ where: { matchId: { in: allMatches } } });
-              await tx.match.deleteMany({ where: { id: { in: allMatches } } });
-            }
-            if (allUsers.length > 0) {
-              await tx.notification.deleteMany({ where: { userId: { in: allUsers } } });
-              await tx.ledgerAccount.deleteMany({ where: { userId: { in: allUsers } } });
-              await tx.wallet.deleteMany({ where: { userId: { in: allUsers } } });
-              await tx.user.deleteMany({ where: { id: { in: allUsers } } });
-            }
-          },
-          { timeout: 30_000 }
-        );
-      }
+      allUsers.length = 0;
+      allMatches.length = 0;
+      allTxIds.length = 0;
     } catch (err) {
       console.error('[durableMoveLog.integration.test] Cleanup failed:', err);
       throw err;
@@ -292,12 +250,15 @@ describeIntegration('Durable move log (real PostgreSQL + Redis)', () => {
     const p2 = await makeEligibleUser('evid-2');
     const match = await stakeAndFund(p1, p2);
 
-    // Settlement is only legal once the match is live: FUNDED -> IN_PLAY (the
-    // server-authoritative start), leaving the durable log empty.
+    // Settlement is only legal once the match is live: activation stages the
+    // holding projection, then startMatchGame performs the server-authoritative
+    // start (FUNDED/READY -> IN_PLAY + live clock), leaving the durable log
+    // empty.
     const { finalizeMatchActivation } = await import('../../services/gameActivationService.js');
     await finalizeMatchActivation(
       (await prisma.gameOutbox.findUnique({ where: { matchId: match.id } })).id
     );
+    await startMatchGame(match.id);
 
     await expect(
       settleGame(match.id, p1.id, p2.id, 'NO_LEGAL_MOVES')

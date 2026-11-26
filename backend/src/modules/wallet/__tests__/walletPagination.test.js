@@ -11,6 +11,18 @@ const mockService = {
   getWalletTransactions: jest.fn(async () => ({ transactions: [], total: 0, page: 1, totalPages: 0 })),
   getWalletBalance: jest.fn(async () => ({ balanceMinorUnits: '0' })),
   createDepositIntent: jest.fn(),
+  findDepositIntentByClientKey: jest.fn(),
+  getDepositIntent: jest.fn(),
+  createDepositQuote: jest.fn(),
+  findDepositQuoteByClientKey: jest.fn(),
+  depositQuotePayload: jest.fn(),
+  DepositQuoteError: class DepositQuoteError extends Error {
+    constructor(message, code) {
+      super(message);
+      this.name = 'DepositQuoteError';
+      this.code = code;
+    }
+  },
   parseMinorUnits: jest.fn(),
   parseIdempotencyKey: jest.fn(),
 };

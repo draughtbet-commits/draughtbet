@@ -89,51 +89,9 @@ describeIntegration('Turn deadlines (real PostgreSQL + Redis)', () => {
       for (const userId of allUsers) {
         await redis.del(`user:${userId}:activeMatch`);
       }
-      if (allUsers.length > 0 || allMatches.length > 0 || allTxIds.length > 0) {
-        await prisma.$transaction(
-          async (tx) => {
-            const userAccounts = allUsers.length
-              ? await tx.ledgerAccount.findMany({
-                  where: { userId: { in: allUsers } },
-                  select: { id: true }
-                })
-              : [];
-            const accountIds = userAccounts.map((a) => a.id);
-            const matchTxs = allMatches.length
-              ? await tx.ledgerTransaction.findMany({
-                  where: { relatedMatchId: { in: allMatches } },
-                  select: { id: true }
-                })
-              : [];
-            const ledgerTxIds = [...new Set([...allTxIds, ...matchTxs.map((t) => t.id)])];
-
-            if (ledgerTxIds.length > 0 || accountIds.length > 0) {
-              await tx.ledgerEntry.deleteMany({
-                where: {
-                  OR: [
-                    ...(ledgerTxIds.length > 0 ? [{ transactionId: { in: ledgerTxIds } }] : []),
-                    ...(accountIds.length > 0 ? [{ accountId: { in: accountIds } }] : [])
-                  ]
-                }
-              });
-            }
-            if (ledgerTxIds.length > 0) {
-              await tx.ledgerTransaction.deleteMany({ where: { id: { in: ledgerTxIds } } });
-            }
-            if (allMatches.length > 0) {
-              await tx.matchMove.deleteMany({ where: { matchId: { in: allMatches } } });
-              await tx.match.deleteMany({ where: { id: { in: allMatches } } });
-            }
-            if (allUsers.length > 0) {
-              await tx.notification.deleteMany({ where: { userId: { in: allUsers } } });
-              await tx.ledgerAccount.deleteMany({ where: { userId: { in: allUsers } } });
-              await tx.wallet.deleteMany({ where: { userId: { in: allUsers } } });
-              await tx.user.deleteMany({ where: { id: { in: allUsers } } });
-            }
-          },
-          { timeout: 30_000 }
-        );
-      }
+      allUsers.length = 0;
+      allMatches.length = 0;
+      allTxIds.length = 0;
     } catch (err) {
       console.error('[timeControl.integration.test] Cleanup failed:', err);
       throw err;

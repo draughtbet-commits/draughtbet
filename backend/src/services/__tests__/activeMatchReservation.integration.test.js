@@ -12,6 +12,7 @@ const { ActiveMatchError, debitStakes } = await import('../matchService.js');
 const { PRETTERMINAL_STATUSES } = await import('../../modules/match/service.js');
 const { getUserLedgerProjections, ensureUserAccounts, ensureSystemAccount, postLedgerTransaction } = await import('../../services/ledgerService.js');
 const { processGameActivationSweep } = await import('../../jobs/gameActivationSweep.js');
+const { startMatchGame } = await import('../../sockets/gameManager.js');
 const { settleGameWithRetry } = await import('../../sockets/settlement.js');
 
 const describeIntegration =
@@ -78,7 +79,6 @@ describeIntegration('One pre-terminal match per player (real PostgreSQL + Redis)
   const cleanup = async () => {
     const userIds = [...allUsers];
     const matchIds = [...allMatches];
-    const txIds = [...allTxIds];
     try {
       for (const matchId of matchIds) {
         await redis.del(`match:${matchId}`);
@@ -86,64 +86,6 @@ describeIntegration('One pre-terminal match per player (real PostgreSQL + Redis)
       for (const uId of userIds) {
         await redis.del(`user:${uId}:activeMatch`);
       }
-
-      if (userIds.length > 0 || matchIds.length > 0 || txIds.length > 0) {
-        await prisma.$transaction(
-          async (tx) => {
-            // 1. Delete ledger entries & transactions BEFORE match/user/account teardown.
-            const userAccounts = userIds.length
-              ? await tx.ledgerAccount.findMany({
-                  where: { userId: { in: userIds } },
-                  select: { id: true }
-                })
-              : [];
-            const accountIds = userAccounts.map((a) => a.id);
-
-            const matchLedgerTxs = matchIds.length
-              ? await tx.ledgerTransaction.findMany({
-                  where: { relatedMatchId: { in: matchIds } },
-                  select: { id: true }
-                })
-              : [];
-            const allLedgerTxIds = [...new Set([...txIds, ...matchLedgerTxs.map((t) => t.id)])];
-
-            if (allLedgerTxIds.length > 0 || accountIds.length > 0) {
-              await tx.ledgerEntry.deleteMany({
-                where: {
-                  OR: [
-                    ...(allLedgerTxIds.length > 0 ? [{ transactionId: { in: allLedgerTxIds } }] : []),
-                    ...(accountIds.length > 0 ? [{ accountId: { in: accountIds } }] : [])
-                  ]
-                }
-              });
-            }
-            if (allLedgerTxIds.length > 0) {
-              await tx.ledgerTransaction.deleteMany({ where: { id: { in: allLedgerTxIds } } });
-            }
-
-            // 2. Delete match-scoped & user-scoped domain rows in dependency order.
-            if (matchIds.length > 0) {
-              await tx.matchMove.deleteMany({ where: { matchId: { in: matchIds } } });
-              await tx.stakeReservation.deleteMany({ where: { matchId: { in: matchIds } } });
-              await tx.gameOutbox.deleteMany({ where: { matchId: { in: matchIds } } });
-              await tx.match.deleteMany({ where: { id: { in: matchIds } } });
-            }
-            if (userIds.length > 0) {
-              await tx.notification.deleteMany({ where: { userId: { in: userIds } } });
-              await tx.depositIntent.deleteMany({ where: { userId: { in: userIds } } });
-              await tx.withdrawal.deleteMany({ where: { userId: { in: userIds } } });
-              await tx.callout.deleteMany({
-                where: { OR: [{ challengerId: { in: userIds } }, { opponentId: { in: userIds } }] }
-              });
-              await tx.ledgerAccount.deleteMany({ where: { userId: { in: userIds } } });
-              await tx.wallet.deleteMany({ where: { userId: { in: userIds } } });
-              await tx.user.deleteMany({ where: { id: { in: userIds } } });
-            }
-          },
-          { timeout: 30_000 }
-        );
-      }
-
       allUsers.length = 0;
       allMatches.length = 0;
       allTxIds.length = 0;
@@ -248,6 +190,7 @@ describeIntegration('One pre-terminal match per player (real PostgreSQL + Redis)
 
     const match1 = await stakeAndFund(a, b);
     await processGameActivationSweep();
+    await startMatchGame(match1.id);
 
     expect(await pointer(a.id)).toBe(match1.id);
     expect(await pointer(b.id)).toBe(match1.id);
@@ -272,6 +215,7 @@ describeIntegration('One pre-terminal match per player (real PostgreSQL + Redis)
 
     // Match must be live (IN_PLAY) before it can settle.
     await processGameActivationSweep();
+    await startMatchGame(match1.id);
 
     // Simulate a newer game started after match1: the pointers now belong to
     // 'ghost-match-2'. Settling match1 must NOT delete them.

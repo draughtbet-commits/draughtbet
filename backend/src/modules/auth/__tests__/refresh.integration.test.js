@@ -58,7 +58,7 @@ describeIntegration('Refresh token rotation (real PostgreSQL + real Redis)', () 
     expect(await redis.keys(`refresh:${user.id}:*`)).toHaveLength(1);
   });
 
-  it('reuse of a consumed token is rejected and never grants a successor', async () => {
+  it('reuse of a consumed token is rejected and revokes the session family (AUTH-01 security hardening)', async () => {
     const user = await makeUser();
     const { refreshToken } = await AuthService.issueTokens(user.id);
     const rotated = await AuthService.refresh(user.id, refreshToken);
@@ -66,9 +66,10 @@ describeIntegration('Refresh token rotation (real PostgreSQL + real Redis)', () 
     await expect(AuthService.refresh(user.id, refreshToken))
       .rejects.toThrow('Invalid or expired refresh token');
 
-    // The granted successor is intact; the reused token produced nothing new.
-    expect(await redis.exists(`refresh:${user.id}:${rotated.refreshToken}`)).toBe(1);
-    expect(await redis.keys(`refresh:${user.id}:*`)).toHaveLength(1);
+    // AUTH-01: Replay of an already-superseded refresh token triggers family revocation,
+    // revoking the granted successor and clearing all refresh tokens for the account.
+    expect(await redis.exists(`refresh:${user.id}:${rotated.refreshToken}`)).toBe(0);
+    expect(await redis.keys(`refresh:${user.id}:*`)).toHaveLength(0);
   });
 
   it('revocation clears every refresh token a user holds', async () => {

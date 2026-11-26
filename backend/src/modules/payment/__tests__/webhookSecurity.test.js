@@ -12,6 +12,7 @@ const mockLogger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() };
 
 jest.unstable_mockModule('../../wallet/service.js', () => ({
   processDepositWebhook: mockProcessDepositWebhook,
+  processDepositFailure: jest.fn(),
   parseDecimalMajorToMinor: jest.fn((v) => BigInt(Math.round(Number(v) * 100))),
   parseMinorUnits: jest.fn(),
   parseIdempotencyKey: jest.fn()

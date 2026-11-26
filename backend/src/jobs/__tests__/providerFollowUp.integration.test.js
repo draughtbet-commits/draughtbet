@@ -84,23 +84,19 @@ const fakeProvider = (verifyStatus) => ({
     return service.beginPayout(requested.id);
   };
 
-  // Every suite shares one CUSTOMER_LIABILITY account, so the fixture money
-  // must be fully unwound here: deleting the deposit/reserve/complete postings
-  // cascades their entries (liability back to 0) before the domain rows go.
+  // Non-append-only domain rows are cleaned up between tests.
+  // Immutable ledger entries and transactions are preserved.
   afterEach(async () => {
-    const keys = [];
-    for (const id of withdrawalIds) {
-      keys.push(`withdrawal:complete:${id}`, `withdrawal:reserve:${id}`, `withdrawal:release:${id}`);
+    try {
+      await prisma.withdrawal.deleteMany({ where: { id: { in: withdrawalIds } } });
+      await prisma.outboxEvent.deleteMany({ where: { aggregateId: walletId } });
+      await prisma.notification.deleteMany({ where: { userId } });
+      await prisma.depositIntent.deleteMany({ where: { userId } });
+      await prisma.bankAccount.deleteMany({ where: { id: bankAccountId } });
+      await prisma.saferPlayDailyUsage.deleteMany({ where: { userId } });
+    } catch {
+      // Best-effort cleanup of non-append-only test rows
     }
-    for (const depRef of depositRefs) keys.push(`deposit:credit:${depRef}`);
-    await prisma.ledgerTransaction.deleteMany({ where: { idempotencyKey: { in: keys } } });
-    await prisma.withdrawal.deleteMany({ where: { id: { in: withdrawalIds } } });
-    await prisma.outboxEvent.deleteMany({ where: { aggregateId: walletId } });
-    await prisma.notification.deleteMany({ where: { userId } });
-    await prisma.depositIntent.deleteMany({ where: { userId } });
-    await prisma.bankAccount.deleteMany({ where: { id: bankAccountId } });
-    await prisma.wallet.deleteMany({ where: { id: walletId } });
-    await prisma.user.deleteMany({ where: { id: userId } });
     withdrawalIds.length = 0;
     depositRefs.length = 0;
   });
@@ -140,7 +136,7 @@ const fakeProvider = (verifyStatus) => ({
     const [row] = await prisma.withdrawal.findMany({ where: { id } });
     expect(row.status).toBe('COMPLETED');
 
-    // WITHDRAWAL_COMPLETE posting: pending funds moved to liability
+    // WITHDRAWAL_CONFIRMED posting: pending funds moved to liability
     const complete = await prisma.ledgerTransaction.findUnique({
       where: { idempotencyKey: `withdrawal:complete:${id}` }
     });

@@ -23,10 +23,12 @@
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
     "express-rate-limit": "^8.5.2",
+    "firebase-admin": "^14.5.0",
     "helmet": "^8.3.0",
     "ioredis": "^5.11.1",
     "jsonwebtoken": "^9.0.3",
     "node-cron": "^4.6.0",
+    "otplib": "^13.5.0",
     "pg": "^8.22.0",
     "pino": "^10.3.1",
     "pino-http": "^11.0.0",
@@ -42,6 +44,7 @@
     "jest-mock-extended": "^4.0.1",
     "prisma": "7.9.0",
     "socket.io-client": "^4.8.3",
-    "supertest": "^7.2.2"
+    "supertest": "^7.2.2",
+    "ws": "8.21.1"
   }
 }

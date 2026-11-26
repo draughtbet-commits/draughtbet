@@ -6,6 +6,7 @@
 import crypto from 'crypto';
 import prisma from '../../utils/db.js';
 import { runFinancialReconciliation } from '../financialReconciliation.js';
+import { ensureSystemAccount } from '../../services/ledgerService.js';
 
 const describeIntegration =
   process.env.RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -24,20 +25,11 @@ describeIntegration('Financial reconciliation (real PostgreSQL)', () => {
   afterEach(cleanup);
 
   // The check asserts exactly ONE CUSTOMER_LIABILITY across the whole book, so
-  // reuse any that already exists rather than ever creating a second one.
+  // reuse the canonical singleton rather than ever creating a second one.
   const ensureLiability = async () => {
     if (liabilityId) return liabilityId;
-    const existing = await prisma.ledgerAccount.findFirst({
-      where: { type: 'CUSTOMER_LIABILITY', userId: null, currency: 'NGN' }
-    });
-    if (existing) {
-      liabilityId = existing.id;
-      return liabilityId;
-    }
-    const created = await prisma.ledgerAccount.create({
-      data: { userId: null, type: 'CUSTOMER_LIABILITY', currency: 'NGN' }
-    });
-    liabilityId = created.id;
+    const account = await ensureSystemAccount(prisma, 'CUSTOMER_LIABILITY', 'NGN');
+    liabilityId = account.id;
     return liabilityId;
   };
 
@@ -55,17 +47,13 @@ describeIntegration('Financial reconciliation (real PostgreSQL)', () => {
       }
     });
     const wallet = await prisma.wallet.create({ data: { userId: user.id } });
-    cleanups.push(() => prisma.user.deleteMany({ where: { id: user.id } }));
-
     const player = await prisma.ledgerAccount.create({
       data: { userId: user.id, type: 'PLAYER_AVAILABLE', currency: 'NGN' }
     });
-    cleanups.push(() => prisma.ledgerAccount.deleteMany({ where: { id: player.id } }));
-
     const liability = await ensureLiability();
     const tx = await prisma.ledgerTransaction.create({
       data: {
-        type: 'DEPOSIT_CREDIT',
+        type: 'DEPOSIT_CONFIRMED',
         idempotencyKey: `deposit:credit:finrec-${crypto.randomUUID()}`,
         entries: {
           create: [
@@ -75,7 +63,6 @@ describeIntegration('Financial reconciliation (real PostgreSQL)', () => {
         }
       }
     });
-    cleanups.push(() => prisma.ledgerTransaction.deleteMany({ where: { id: tx.id } }));
     return { user, wallet, player };
   };
 
@@ -123,7 +110,7 @@ describeIntegration('Financial reconciliation (real PostgreSQL)', () => {
     cleanups.push(() => prisma.withdrawal.deleteMany({ where: { id: withdrawal.id } }));
     const bogus = await prisma.ledgerTransaction.create({
       data: {
-        type: 'WITHDRAWAL_COMPLETE',
+        type: 'WITHDRAWAL_CONFIRMED',
         idempotencyKey: `withdrawal:complete:${withdrawal.id}`,
         entries: {
           create: [
@@ -133,7 +120,6 @@ describeIntegration('Financial reconciliation (real PostgreSQL)', () => {
         }
       }
     });
-    cleanups.push(() => prisma.ledgerTransaction.deleteMany({ where: { id: bogus.id } }));
 
     const result = await runFinancialReconciliation();
 

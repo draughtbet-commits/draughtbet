@@ -61,54 +61,10 @@ describeIntegration('LedgerService (real PostgreSQL)', () => {
   };
 
   const cleanup = async () => {
-    const userIds = [...createdUsers];
-    const txIds = [...createdTxIds];
-    if (userIds.length === 0 && txIds.length === 0) return;
-
-    try {
-      await prisma.$transaction(
-        async (tx) => {
-          // 1. Delete ledger transactions & entries BEFORE user/account records
-          //    so a mid-cleanup interruption never leaves half-deleted ledger legs.
-          const userAccounts = userIds.length
-            ? await tx.ledgerAccount.findMany({
-                where: { userId: { in: userIds } },
-                select: { id: true }
-              })
-            : [];
-          const accountIds = userAccounts.map((a) => a.id);
-
-          if (txIds.length > 0 || accountIds.length > 0) {
-            await tx.ledgerEntry.deleteMany({
-              where: {
-                OR: [
-                  ...(txIds.length > 0 ? [{ transactionId: { in: txIds } }] : []),
-                  ...(accountIds.length > 0 ? [{ accountId: { in: accountIds } }] : [])
-                ]
-              }
-            });
-          }
-          if (txIds.length > 0) {
-            await tx.ledgerTransaction.deleteMany({
-              where: { id: { in: txIds } }
-            });
-          }
-
-          // 2. Delete dependent wallets, accounts, and users strictly scoped to this suite.
-          if (userIds.length > 0) {
-            await tx.wallet.deleteMany({ where: { userId: { in: userIds } } });
-            await tx.ledgerAccount.deleteMany({ where: { userId: { in: userIds } } });
-            await tx.user.deleteMany({ where: { id: { in: userIds } } });
-          }
-        },
-        { timeout: 30_000 }
-      );
-      createdUsers.length = 0;
-      createdTxIds.length = 0;
-    } catch (err) {
-      console.error('[ledger.integration.test] Cleanup failed:', err);
-      throw err;
-    }
+    // Preserve immutable append-only ledger entries and transactions.
+    // Entities use unique IDs and emails per test run.
+    createdUsers.length = 0;
+    createdTxIds.length = 0;
   };
 
   afterEach(cleanup, 60_000);
@@ -148,7 +104,7 @@ describeIntegration('LedgerService (real PostgreSQL)', () => {
     expect(openingCount).toBe(1);
   });
 
-  it('a balanced STAKE_LOCK moves available -> locked and projections reflect it', async () => {
+  it('a balanced stake reservation moves available -> locked and projections reflect it', async () => {
     const { user, wallet } = await makeEligibleUser(50000n);
 
     const accounts = await prisma.ledgerAccount.findMany({
@@ -171,7 +127,7 @@ describeIntegration('LedgerService (real PostgreSQL)', () => {
 
     const result = await prisma.$transaction(async (tx) =>
       postLedgerTransaction(tx, {
-        type: 'STAKE_LOCK',
+        type: 'STAKE_RESERVED',
         idempotencyKey: `stake-lock:${wallet.id}`,
         entries: [
           { accountId: available.id, amountMinorUnits: -50000n },
@@ -181,7 +137,7 @@ describeIntegration('LedgerService (real PostgreSQL)', () => {
       })
     );
     expect(result.replayed).toBe(false);
-    expect(result.transaction.type).toBe('STAKE_LOCK');
+    expect(result.transaction.type).toBe('STAKE_RESERVED');
     createdTxIds.push(result.transaction.id);
 
     const projections = await getUserLedgerProjections(prisma, user.id);

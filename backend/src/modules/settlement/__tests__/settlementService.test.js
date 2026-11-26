@@ -15,6 +15,12 @@ const mockPrisma = {
     create: jest.fn(({ data }) => ({ id: 'notif-1', ...data, createdAt: new Date() }))
   },
   wallet: { findUnique: jest.fn(() => ({ id: 'wallet-1', currency: 'NGN' })) },
+  playerStats: { findUnique: jest.fn(() => null), upsert: jest.fn(async ({ data }) => ({ id: 'ps-1', ...data })) },
+  ratingEvent: {
+    createMany: jest.fn(async ({ data }) => ({ count: data.length })),
+    findMany: jest.fn(async () => [])
+  },
+  user: { update: jest.fn(async ({ data }) => data) },
   outboxEvent: {
     create: jest.fn(({ data }) => ({ id: 'ob-1', ...data })),
     findUnique: jest.fn(() => null)
@@ -106,6 +112,37 @@ describe('SettlementService', () => {
         data: { status: 'SETTLED' }
       });
 
+      // player stats + rating history (provisional K=40, 1200 start): equal
+      // expectation so a win moves +20 and a loss -20. Both ranks stay AMATEUR
+      // (< masterRankMinRating), and the events carry the spec's audit fields.
+      expect(mockPrisma.playerStats.upsert).toHaveBeenCalledTimes(2);
+      expect(mockPrisma.ratingEvent.createMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: [
+            expect.objectContaining({
+              userId: 'player-1',
+              matchId: 'm1',
+              ratingAfter: 1220,
+              delta: 20,
+              result: 'WIN',
+              rated: true,
+              previousRank: 'AMATEUR',
+              newRank: 'AMATEUR'
+            }),
+            expect.objectContaining({
+              userId: 'player-2',
+              matchId: 'm1',
+              ratingAfter: 1180,
+              delta: -20,
+              result: 'LOSS',
+              rated: true
+            })
+          ]
+        })
+      );
+      // No rank change -> no tier rewrite, no promotion notification.
+      expect(mockPrisma.user.update).not.toHaveBeenCalled();
+
       // durable delivery events for the drainer: win/loss notifications +
       // winner wallet.updated, atomic with the claim
       const enqueued = mockPrisma.outboxEvent.create.mock.calls.map(([args]) => args.data);
@@ -153,6 +190,32 @@ describe('SettlementService', () => {
       expect(enqueued.every((e) => e.eventType === 'wallet.updated')).toBe(true);
       expect(enqueued).toContainEqual(expect.objectContaining({ dedupeKey: 'wallet:settle:m1:player-1' }));
       expect(enqueued).toContainEqual(expect.objectContaining({ dedupeKey: 'wallet:settle:m1:player-2' }));
+    });
+  });
+
+  describe('settleMatch — rank promotion', () => {
+    it('rewrites User.tier and enqueues a RANK_UP notification when a band is crossed', async () => {
+      mockPrisma.match.findUnique.mockResolvedValue(activeMatch());
+      mockPrisma.match.updateMany.mockResolvedValue({ count: 1 });
+      mockPrisma.matchSettlement.findUnique.mockResolvedValue(null);
+      mockPrisma.matchSettlement.create.mockResolvedValue({ id: 'set-promo', matchId: 'm1', netPayoutMinorUnits: 180_000n });
+      mockPrisma.platformSettings.findUnique.mockResolvedValue({ masterRankMinRating: 1400, proRankMinRating: 1800 });
+      mockPrisma.playerStats.findUnique.mockImplementation(async ({ where }) =>
+        ({ userId: where.userId, rating: 1390, totalMatches: 30 })
+      );
+
+      const result = await settleMatch('m1', { result: 'WIN', winnerId: 'player-1', loserId: 'player-2', endReason: 'resign' });
+
+      expect(mockPrisma.user.update).toHaveBeenCalledWith({ where: { id: 'player-1' }, data: { tier: 'MASTER' } });
+      expect(result.ratings.find((r) => r.userId === 'player-1')).toMatchObject({
+        previousRank: 'AMATEUR',
+        newRank: 'MASTER',
+        isRankUp: true
+      });
+      const enqueued = mockPrisma.outboxEvent.create.mock.calls.map(([args]) => args.data);
+      expect(enqueued).toContainEqual(
+        expect.objectContaining({ dedupeKey: 'notify:rank:m1:player-1:MASTER' })
+      );
     });
   });
 
@@ -238,6 +301,85 @@ describe('SettlementService', () => {
       mockPrisma.match.findUnique.mockResolvedValue(null);
       await expect(settleMatch('nope', { result: 'DRAW', endReason: 'draw' }))
         .rejects.toThrow(MatchNotSettleableError);
+    });
+  });
+
+  describe('settleMatch — free play', () => {
+    const freePlayMatch = (overrides = {}) => activeMatch({
+      id: 'm1',
+      mode: 'FREE_PLAY',
+      stakeMinorUnits: BigInt(0),
+      rated: false,
+      playerLightId: 'player-1',
+      playerDarkId: 'bot:m1',
+      settlementCommissionPercent: null,
+      ...overrides
+    });
+
+    it('finishes a free-play win with no money and no rating', async () => {
+      mockPrisma.match.findUnique.mockResolvedValue(freePlayMatch());
+      mockPrisma.match.updateMany.mockResolvedValue({ count: 1 });
+
+      const result = await settleMatch('m1', {
+        result: 'WIN', winnerId: 'player-1', loserId: 'bot:m1', endReason: 'NO_LEGAL_MOVES'
+      });
+
+      expect(result.claimed).toBe(true);
+      expect(result.payout).toBe(0n);
+      expect(result.settlement).toBeNull();
+
+      // LIVE -> COMPLETED (never SETTLED: there is no money to settle).
+      expect(mockPrisma.match.updateMany).toHaveBeenCalledWith({
+        where: { id: 'm1', status: { in: ['ACTIVE', 'IN_PLAY'] } },
+        data: expect.objectContaining({ status: 'COMPLETED', winnerId: 'player-1', endReason: 'NO_LEGAL_MOVES' })
+      });
+
+      // The ledger, receipts, reservations and ratings must all stay untouched.
+      expect(mockPostSettlementWin).not.toHaveBeenCalled();
+      expect(mockPostSettlementDraw).not.toHaveBeenCalled();
+      expect(mockPrisma.matchSettlement.create).not.toHaveBeenCalled();
+      expect(mockPrisma.matchReceipt.createMany).not.toHaveBeenCalled();
+      expect(mockPrisma.stakeReservation.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.ratingEvent.createMany).not.toHaveBeenCalled();
+      expect(mockPrisma.playerStats.upsert).not.toHaveBeenCalled();
+    });
+
+    it('finishes a free-play draw with no refund', async () => {
+      mockPrisma.match.findUnique.mockResolvedValue(freePlayMatch());
+      mockPrisma.match.updateMany.mockResolvedValue({ count: 1 });
+
+      const result = await settleMatch('m1', { result: 'DRAW', endReason: 'DRAW_THREEFOLD' });
+
+      expect(result.claimed).toBe(true);
+      expect(result.payout).toBe(0n);
+      expect(mockPrisma.match.updateMany).toHaveBeenCalledWith({
+        where: { id: 'm1', status: { in: ['ACTIVE', 'IN_PLAY'] } },
+        data: expect.objectContaining({ status: 'COMPLETED', endReason: 'DRAW_THREEFOLD' })
+      });
+      expect(mockPostSettlementDraw).not.toHaveBeenCalled();
+      expect(mockPrisma.matchReceipt.createMany).not.toHaveBeenCalled();
+    });
+
+    it('replays idempotently once the free-play match is COMPLETED', async () => {
+      mockPrisma.match.findUnique.mockResolvedValue(freePlayMatch({ status: 'COMPLETED' }));
+
+      const result = await settleMatch('m1', {
+        result: 'WIN', winnerId: 'player-1', loserId: 'bot:m1', endReason: 'NO_LEGAL_MOVES'
+      });
+
+      expect(result.claimed).toBe(false);
+      expect(result.replayed).toBe(true);
+      expect(result.payout).toBe(0n);
+      expect(mockPrisma.match.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('still refuses a board-derived outcome with no durable evidence', async () => {
+      mockPrisma.match.findUnique.mockResolvedValue(freePlayMatch());
+      mockPrisma.matchMove.findFirst.mockResolvedValue(null);
+      await expect(settleMatch('m1', {
+        result: 'WIN', winnerId: 'player-1', loserId: 'bot:m1', endReason: 'NO_LEGAL_MOVES'
+      })).rejects.toThrow(InvalidSettlementError);
+      expect(mockPrisma.match.updateMany).not.toHaveBeenCalled();
     });
   });
 });
